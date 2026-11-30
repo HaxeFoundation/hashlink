@@ -86,7 +86,7 @@ static bool break_on_trap( hl_thread_info *t, hl_trap_ctx *trap, vdynamic *v ) {
 			}
 		}
 		hl_type *ot = ((hl_type**)trap->tcheck)[1]; // it's an obj with first field is a hl_type
-		if( !ot || hl_safe_cast(v->t,ot) ) return false;
+		if( !ot || ot->kind == HDYN || hl_safe_cast(v->t,ot) ) return false;
 		if( vvalue != NULL && hl_safe_cast(vvalue->t,ot) ) return false;
 		trap = trap->prev;
 	}
