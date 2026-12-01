@@ -2313,7 +2313,17 @@ static void emit_opcode( emit_ctx *ctx, hl_opcode *o ) {
 					offs = m->globals_indexes[gindex];
 				}
 			}
+			void **tchecks = NULL;
+			int count = 0;
+			while( cat[count + 1].op == OCatch ) count++;
+			if( count ) {
+				tchecks = hl_malloc(&m->ctx.alloc,sizeof(void*)*(count + 1));
+				for(int i=0;i<count;i++)
+					tchecks[i] = m->globals_data + m->globals_indexes[cat[i + 1].p1];
+				tchecks[count] = NULL;
+			}
 			STORE_MEM(st, (int)(int_val)&trap->tcheck, addr ? LOAD_MEM_PTR(LOAD_CONST_PTR(addr),offs) : LOAD_CONST_PTR(NULL));
+			STORE_MEM(st, (int)(int_val)&trap->tchecks, LOAD_CONST_PTR(tchecks));
 
 			void *fun = SETJMP_FUN;
 			ereg args[2];
