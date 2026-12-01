@@ -767,32 +767,21 @@ HL_PRIM void HL_NAME(win_set_position)(dx_window *win, int x, int y) {
 
 // initially written with the intent to center on closest monitor; however, SDL centers to primary, so both options are provided
 HL_PRIM void HL_NAME(win_center)(dx_window *win, bool centerPrimary) {
-	int scnX = 0;
-	int scnY = 0;
-	int scnWidth = -1;
-	int scnHeight = -1;
-	if( centerPrimary ) {
-		scnWidth = GetSystemMetrics(SM_CXSCREEN);
-		scnHeight = GetSystemMetrics(SM_CYSCREEN);
-	} else {
-		HMONITOR m = MonitorFromWindow(win, MONITOR_DEFAULTTONEAREST);
-		if( m != NULL ) {
-			MONITORINFO info;
-			info.cbSize = sizeof(MONITORINFO);
-			GetMonitorInfo(m, &info);
-			RECT screen = info.rcMonitor; // "rcMonitor" to match SM_CXSCREEN/SM_CYSCREEN measurements
-			scnX = screen.left;
-			scnY = screen.top;
-			scnWidth = (screen.right - scnX);
-			scnHeight = (screen.bottom - scnY);
-		}
-	}
-	if( scnWidth >= 0 && scnHeight >= 0 ) {
-		int winWidth = 0;
-		int winHeight = 0;
-		HL_NAME(win_get_size)(win, &winWidth, &winHeight);
-		HL_NAME(win_set_position)(win, scnX + ((scnWidth - winWidth) / 2), scnY + ((scnHeight - winHeight) / 2));
-	}
+	POINT origin = { 0, 0 };
+	HMONITOR m = centerPrimary ? MonitorFromPoint(origin, MONITOR_DEFAULTTOPRIMARY) : MonitorFromWindow(win, MONITOR_DEFAULTTONEAREST);
+	MONITORINFO info;
+	info.cbSize = sizeof(MONITORINFO);
+	if( m == NULL || !GetMonitorInfo(m, &info) )
+		return;
+	// center the whole window (title bar and borders included) in the work area (excluding the taskbar)
+	RECT work = info.rcWork;
+	RECT r;
+	GetWindowRect(win, &r);
+	int x = work.left + ((work.right - work.left) - (r.right - r.left)) / 2;
+	int y = work.top + ((work.bottom - work.top) - (r.bottom - r.top)) / 2;
+	// keep the title bar reachable when the window is larger than the work area
+	if( y < work.top ) y = work.top;
+	HL_NAME(win_set_position)(win, x, y);
 }
 
 HL_PRIM void HL_NAME(win_resize)(dx_window *win, int mode) {
