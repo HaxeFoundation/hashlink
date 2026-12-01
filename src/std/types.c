@@ -656,6 +656,49 @@ HL_PRIM int hl_type_data_size( hl_type *t ) {
 	}
 }
 
+HL_PRIM vbyte *hl_type_get_field( hl_type *t, int offset, hl_type **ft ) {
+	int i;
+	*ft = NULL;
+	switch( t->kind ) {
+	case HOBJ:
+	case HSTRUCT: {
+		hl_runtime_obj *rt = hl_get_obj_rt(t);
+		for(i=0;i<rt->nfields;i++) {
+			hl_obj_field *f = hl_obj_field_fetch(t,i);
+			int pos = rt->fields_indexes[i];
+			if( f->t->kind == HPACKED ) {
+				if( offset < pos || offset >= pos + hl_get_obj_rt(f->t->tparam)->size )
+					continue;
+				uchar *sub = (uchar*)hl_type_get_field(f->t->tparam, offset - pos, ft);
+				if( sub == NULL )
+					return NULL;
+				int l1 = ustrlen(f->name), l2 = ustrlen(sub);
+				uchar *name = (uchar*)hl_gc_alloc_noptr((l1 + l2 + 2) * sizeof(uchar));
+				memcpy(name, f->name, l1 * sizeof(uchar));
+				name[l1] = '.';
+				memcpy(name + l1 + 1, sub, (l2 + 1) * sizeof(uchar));
+				return (vbyte*)name;
+			}
+			if( pos == offset && f->t->kind != HVOID ) {
+				*ft = f->t;
+				return (vbyte*)f->name;
+			}
+		}
+		break;
+	}
+	case HVIRTUAL:
+		for(i=0;i<t->virt->nfields;i++)
+			if( t->virt->indexes[i] == offset && t->virt->fields[i].t->kind != HVOID ) {
+				*ft = t->virt->fields[i].t;
+				return (vbyte*)t->virt->fields[i].name;
+			}
+		break;
+	default:
+		break;
+	}
+	return NULL;
+}
+
 DEFINE_PRIM(_BYTES, type_str, _TYPE);
 DEFINE_PRIM(_BYTES, type_name, _TYPE);
 DEFINE_PRIM(_I32, type_args_count, _TYPE);
@@ -670,6 +713,7 @@ DEFINE_PRIM(_ARR, enum_parameters, _DYN);
 DEFINE_PRIM(_BOOL, type_set_global, _TYPE _DYN);
 DEFINE_PRIM(_VOID, register_guid_name, _I64 _BYTES);
 DEFINE_PRIM(_I32, type_data_size, _TYPE);
+DEFINE_PRIM(_BYTES, type_get_field, _TYPE _I32 _REF(_TYPE));
 
 typedef void hl_mlookup_map;
 extern hl_mlookup_map *hl_mlookup_alloc();
