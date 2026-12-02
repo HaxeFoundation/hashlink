@@ -25,6 +25,8 @@
 static jit_ctx *current_ctx = NULL;
 
 int hl_jit_trampoline = -1;
+int hl_jit_null_rets[2] = { -1, -1 };
+int hl_jit_stub_regs = 0;
 
 static hl_alloc callback_alloc = {0};
 static ptr_set callback_natives = {0};
@@ -359,6 +361,7 @@ void *hl_jit_code( jit_ctx *ctx, hl_module *m, int *codesize, hl_debug_infos **d
 	hl_codegen_final(ctx);
 	arg_reg_count = ctx->cfg.regs.nargs;
 	arg_fp_count = ctx->cfg.floats.nargs;
+	hl_jit_stub_regs = ctx->cfg.stub_regs;
 	call_jit_c2hl = ctx->final_code + ctx->code_funs.c2hl;
 	call_jit_hl2c = ctx->final_code + ctx->code_funs.hl2c;
 #	ifdef WIN64_UNWIND_TABLES
@@ -369,6 +372,13 @@ void *hl_jit_code( jit_ctx *ctx, hl_module *m, int *codesize, hl_debug_infos **d
 	return code;
 }
 
-void hl_jit_patch_method( void*fun, void**newt ) {
-	jit_assert();
+void hl_jit_patch_method( void *old_fun, void **slot ) {
+	unsigned char *b = (unsigned char*)old_fun;
+	unsigned long long addr = (unsigned long long)(int_val)slot;
+	*b++ = 0x48;
+	*b++ = 0xB8;
+	for(int i=0;i<8;i++)
+		*b++ = (unsigned char)(addr >> (i * 8));
+	*b++ = 0xFF;
+	*b++ = 0x20;
 }

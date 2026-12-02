@@ -16,6 +16,7 @@ enum DriverInitFlag {
 	DEBUG;
 	GPU_BASED_VALIDATION;
 	BREAK_ON_ERROR;
+	DRED;
 }
 
 enum abstract Constant(Int) to Int {
@@ -289,6 +290,13 @@ abstract WaitEvent(hl.Abstract<"dx_event">) {
 
 	public function wait( time : Int ) : Bool { return false; }
 	static function create( state : Bool ) : WaitEvent { return null; }
+}
+
+@:hlNative("dx12","aftermath_")
+abstract AftermathContext(hl.Abstract<"dx_aftermath_context">) {
+	public static function createContext( list : CommandList ) : AftermathContext { return null; }
+	public function beginEvent( name : hl.Bytes ) {}
+	public function endEvent() {}
 }
 
 enum abstract DescriptorHeapType(Int) {
@@ -1802,7 +1810,8 @@ class Dx12 {
 	public static function copyDescriptorsSimple( numDescriptors : Int, dstCpuAddress : Address, srcCpuAddress : Address, heapType : DescriptorHeapType ) {
 	}
 
-	public static function checkFeatureSupport( feature : Dx12Feature, data : hl.Bytes, dataSize : Int ) {
+	public static function checkFeatureSupport( feature : Dx12Feature, data : hl.Bytes, dataSize : Int ) : Bool {
+		return false;
 	}
 
 	public static function getDeviceName() {
