@@ -92,8 +92,10 @@ static bool break_on_trap( hl_thread_info *t, hl_trap_ctx *trap, vdynamic *v ) {
 			}
 		}
 		if( trap_catches(trap->tcheck,v,vvalue) ) return false;
-		for(void **c=trap->tchecks;c && *c;c++)
-			if( trap_catches(*(vdynamic**)*c,v,vvalue) ) return false;
+		for(void **c=trap->tchecks;c && *c;c++) {
+			vdynamic *g = *(vdynamic**)*c;
+			if( !g || trap_catches(g,v,vvalue) ) return false;
+		}
 		trap = trap->prev;
 	}
 	return false;

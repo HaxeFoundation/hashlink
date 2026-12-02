@@ -2315,7 +2315,8 @@ static void emit_opcode( emit_ctx *ctx, hl_opcode *o ) {
 			}
 			void **tchecks = NULL;
 			int count = 0;
-			while( cat[count + 1].op == OCatch ) count++;
+			if( cat->op == OCatch && addr )
+				while( cat[count + 1].op == OCatch ) count++;
 			if( count ) {
 				tchecks = hl_malloc(&m->ctx.alloc,sizeof(void*)*(count + 1));
 				for(int i=0;i<count;i++)
