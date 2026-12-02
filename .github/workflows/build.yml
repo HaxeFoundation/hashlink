@@ -44,7 +44,6 @@ jobs:
 
           - architecture: 64
             build_system: cmake
-            cmake_configuration: Release
             download_deps: true
 
     steps: &build-steps
@@ -542,10 +541,13 @@ jobs:
           sudo cp hl /usr/local/bin/
         fi
         sudo cp libhl.* *.hdll /usr/local/lib/
+        # cmake package already bundles shared third-party libs
         if [[ "${{ matrix.os }}-${{ matrix.build_system }}" == "darwin-cmake" ]]; then
-          # cmake package already bundles shared third-party libs
           sudo cp *.dylib /usr/local/lib/
           otool -L *.hdll
+        elif [[ "${{ matrix.os }}-${{ matrix.build_system }}" == "linux-cmake" ]]; then
+          sudo cp -P libopenal.so* /usr/local/lib/ # -P keeps soname symlinks
+          ldd *.hdll
         fi
         sudo cp include/* /usr/local/include/
 
