@@ -546,7 +546,7 @@ jobs:
           sudo cp *.dylib /usr/local/lib/
           otool -L *.hdll
         elif [[ "${{ matrix.os }}-${{ matrix.build_system }}" == "linux-cmake" ]]; then
-          sudo cp -P libopenal.so* /usr/local/lib/ # -P keeps soname symlinks
+          sudo cp *.so* /usr/local/lib/
           ldd *.hdll
         fi
         sudo cp include/* /usr/local/include/
