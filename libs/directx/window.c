@@ -767,6 +767,9 @@ HL_PRIM void HL_NAME(win_set_position)(dx_window *win, int x, int y) {
 
 // initially written with the intent to center on closest monitor; however, SDL centers to primary, so both options are provided
 HL_PRIM void HL_NAME(win_center)(dx_window *win, bool centerPrimary) {
+	// borderless and fullscreen windows already cover their monitor
+	if( get_events(win)->fullscreen )
+		return;
 	POINT origin = { 0, 0 };
 	HMONITOR m = centerPrimary ? MonitorFromPoint(origin, MONITOR_DEFAULTTOPRIMARY) : MonitorFromWindow(win, MONITOR_DEFAULTTONEAREST);
 	MONITORINFO info;
@@ -779,7 +782,8 @@ HL_PRIM void HL_NAME(win_center)(dx_window *win, bool centerPrimary) {
 	GetWindowRect(win, &r);
 	int x = work.left + ((work.right - work.left) - (r.right - r.left)) / 2;
 	int y = work.top + ((work.bottom - work.top) - (r.bottom - r.top)) / 2;
-	// keep the title bar reachable when the window is larger than the work area
+	// keep the title bar and its buttons reachable when the window is larger than the work area
+	if( x < work.left ) x = work.left;
 	if( y < work.top ) y = work.top;
 	HL_NAME(win_set_position)(win, x, y);
 }
