@@ -1219,6 +1219,16 @@ HL_PRIM ID3D12PipelineState *HL_NAME(create_graphics_pipeline_state)( D3D12_GRAP
 	return state;
 }
 
+HL_PRIM vbyte *HL_NAME(pipeline_state_get_cached_blob)( ID3D12PipelineState *state, int *size ) {
+	ID3DBlob *blob = NULL;
+	if( state->GetCachedBlob(&blob) != S_OK )
+		return NULL;
+	*size = (int)blob->GetBufferSize();
+	vbyte *bytes = hl_copy_bytes((vbyte*)blob->GetBufferPointer(), *size);
+	blob->Release();
+	return bytes;
+}
+
 HL_PRIM ID3D12PipelineState *HL_NAME(create_compute_pipeline_state)( D3D12_COMPUTE_PIPELINE_STATE_DESC *desc ) {
 	if (static_driver->gpuCrashTracker)
 		static_driver->gpuCrashTracker->OnCreateComputePipeline(desc);
@@ -1240,6 +1250,7 @@ DEFINE_PRIM(_BYTES, compiler_compile, _COMPILER _BYTES _BYTES _ARR _REF(_I32));
 DEFINE_PRIM(_BYTES, serialize_root_signature, _STRUCT _I32 _REF(_I32));
 DEFINE_PRIM(_RES, rootsignature_create, _BYTES _I32);
 DEFINE_PRIM(_RES, create_graphics_pipeline_state, _STRUCT);
+DEFINE_PRIM(_BYTES, pipeline_state_get_cached_blob, _RES _REF(_I32));
 DEFINE_PRIM(_RES, create_compute_pipeline_state, _STRUCT);
 DEFINE_PRIM(_RES, create_command_signature, _STRUCT _RES);
 

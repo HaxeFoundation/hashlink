@@ -66,6 +66,17 @@ abstract GpuResource(Resource) {
 }
 
 abstract PipelineState(Resource) {
+	/**
+		The pipeline compiled by the driver : given back in `cachedPSO` on the next run, it skips that compilation.
+		Only valid for the same GPU and driver : creating a pipeline from a blob of another one fails.
+	**/
+	public function getCachedBlob() : haxe.io.Bytes {
+		var size = 0;
+		var bytes = get_cached_blob(cast this, size);
+		return bytes == null ? null : @:privateAccess new haxe.io.Bytes(bytes, size);
+	}
+	@:hlNative("?dx12","pipeline_state_get_cached_blob")
+	static function get_cached_blob( ps : PipelineState, size : hl.Ref<Int> ) : hl.Bytes { return null; }
 }
 
 @:forward(release)
