@@ -180,6 +180,8 @@ struct _gc_pheader {
 	int page_kind;
 	gc_allocator_page_data alloc;
 	gc_pheader *next_page;
+	void *owner;
+	int owner_gen;
 #ifdef GC_DEBUG
 	int page_id;
 #endif
@@ -205,6 +207,8 @@ static gc_pheader *gc_free_pheaders = NULL;
 static gc_pheader *gc_alloc_page( int size, int kind, int block_count );
 static void gc_free_page( gc_pheader *page, int block_count );
 
+static volatile int gc_slice_gen = 1;
+
 #ifndef GC_EXTERN_API
 #include "allocator.c"
 #endif
@@ -213,7 +217,7 @@ static hl_threads_info gc_threads;
 
 HL_THREAD_STATIC_VAR hl_thread_info *current_thread;
 
-#if !defined(GC_EXTERN_API) && defined(HL_THREADS) && !defined(GC_DEBUG)
+#if !defined(GC_EXTERN_API) && defined(HL_THREADS) && !defined(GC_DEBUG) && !defined(GC_MEMCHK)
 #	define GC_SLICES
 #	define GC_SLICE_BYTES		2048
 #	define GC_SLICE_SLOTS		(GC_FIXED_PARTS << PAGE_KIND_BITS)
@@ -225,7 +229,6 @@ typedef struct {
 	int gen;
 } gc_slice;
 
-static volatile int gc_slice_gen = 1;
 HL_THREAD_STATIC_VAR gc_slice gc_slices[GC_SLICE_SLOTS];
 
 static int gc_slice_part( int size, int kind ) {
@@ -233,6 +236,33 @@ static int gc_slice_part( int size, int kind ) {
 	if( sz > GC_SIZES[GC_FIXED_PARTS-1] || kind == MEM_KIND_FINALIZER )
 		return -1;
 	return (sz >> GC_ALIGN_BITS) - 1;
+}
+
+#	define GC_VAR_PARTS		2
+
+typedef struct {
+	gc_pheader *page;
+	int gen;
+} gc_var_page;
+
+HL_THREAD_STATIC_VAR gc_var_page gc_var_pages[GC_VAR_PARTS << PAGE_KIND_BITS];
+HL_THREAD_STATIC_VAR int64 gc_var_bytes;
+HL_THREAD_STATIC_VAR int64 gc_var_count;
+
+static int gc_var_part( int *size, int kind ) {
+	int sz = *size + ((-*size) & (GC_ALIGN - 1));
+	if( sz <= GC_SIZES[GC_FIXED_PARTS-1] || kind == MEM_KIND_FINALIZER )
+		return -1;
+	int p;
+	for(p=GC_FIXED_PARTS;p<GC_FIXED_PARTS+GC_VAR_PARTS;p++) {
+		int block = GC_SIZES[p];
+		int query = sz + ((-sz) & (block - 1));
+		if( query < block * 255 ) {
+			*size = query;
+			return p;
+		}
+	}
+	return -1;
 }
 #endif
 
@@ -611,7 +641,33 @@ void *hl_gc_alloc_gen( hl_type *t, int size, int flags ) {
 		}
 	}
 #	endif
+#	ifdef GC_SLICES
+	if( !hl_is_tracking(HL_TRACK_ALLOC) ) {
+		int kind = flags & PAGE_KIND_MASK;
+		int vsize = size;
+		int part = gc_var_part(&vsize, kind);
+		if( part >= 0 ) {
+			gc_var_page *vp = &gc_var_pages[((part - GC_FIXED_PARTS) << PAGE_KIND_BITS) | kind];
+			if( vp->gen == gc_slice_gen && vp->page && (ptr = gc_alloc_var_owned(vp->page, part, vsize)) != NULL ) {
+				gc_var_bytes += vsize;
+				gc_var_count++;
+				if( flags & MEM_ZERO )
+					MZERO(ptr,vsize);
+				else if( MEM_HAS_PTR(flags) && vsize != size )
+					MZERO((char*)ptr+size,vsize-size);
+				return ptr;
+			}
+		}
+	}
+#	endif
 	gc_global_lock(true);
+#	ifdef GC_SLICES
+	gc_stats.allocation_count += gc_var_count;
+	gc_stats.total_requested += gc_var_bytes;
+	gc_stats.total_allocated += gc_var_bytes;
+	gc_var_count = 0;
+	gc_var_bytes = 0;
+#	endif
 	gc_check_mark();
 #	ifdef GC_MEMCHK
 	size += HL_WSIZE;
@@ -668,6 +724,21 @@ void *hl_gc_alloc_gen( hl_type *t, int size, int flags ) {
 			gc_stats.allocation_count += n - 1;
 			gc_stats.total_requested += (int64)(n - 1) * bsize;
 			gc_stats.total_allocated += (int64)n * bsize;
+		} else
+#		endif
+#		ifdef GC_SLICES
+		if( !hl_is_tracking(HL_TRACK_ALLOC) && current_thread && gc_var_part(&allocated, flags & PAGE_KIND_MASK) >= 0 ) {
+			int kind = flags & PAGE_KIND_MASK;
+			int part = gc_var_part(&allocated, kind); // same partition, allocated is already rounded
+			gc_var_page *vp = &gc_var_pages[((part - GC_FIXED_PARTS) << PAGE_KIND_BITS) | kind];
+			gc_pheader *page = NULL;
+			// the previous page is full : given back
+			if( vp->gen == gc_slice_gen && vp->page )
+				vp->page->owner = NULL;
+			ptr = gc_alloc_var(part, allocated, kind, current_thread, &page);
+			vp->page = page;
+			vp->gen = gc_slice_gen;
+			gc_stats.total_allocated += allocated;
 		} else
 #		endif
 		{
