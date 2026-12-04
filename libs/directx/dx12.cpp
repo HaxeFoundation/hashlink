@@ -153,18 +153,52 @@ public:
 		hl_blocking(false);
 	}
 private:
+	// called for each pipeline : keyed by the digest of the DXIL container, the Aftermath hash is only computed on crash
 	void RegisterShader(const D3D12_SHADER_BYTECODE& shader)
 	{
 		if (shader.pShaderBytecode == nullptr)
 			return;
-		std::lock_guard<std::mutex> lock(m_mutex);
-		GFSDK_Aftermath_ShaderBinaryHash hash;
-		GFSDK_Aftermath_GetShaderHash(GFSDK_Aftermath_Version_API, &shader, &hash);
-		if (m_shaders.find(hash.hash) != m_shaders.end())
-			return;
-
 		const uint8_t* bytes = (const uint8_t*)shader.pShaderBytecode;
-		m_shaders[hash.hash].assign(bytes, bytes + shader.BytecodeLength);
+		ShaderKey key = { { 0, 0 }, shader.BytecodeLength };
+		if (shader.BytecodeLength >= 20)
+			memcpy(key.digest, bytes + 4, 16);
+		if (key.digest[0] == 0 && key.digest[1] == 0)
+			key.digest[0] = HashBytes(bytes, shader.BytecodeLength);
+		std::lock_guard<std::mutex> lock(m_mutex);
+		ShaderData& s = m_shaders[key];
+		if (s.bytes.empty())
+			s.bytes.assign(bytes, bytes + shader.BytecodeLength);
+	}
+
+	static uint64_t HashBytes(const uint8_t* bytes, size_t size)
+	{
+		uint64_t h = 14695981039346656037ULL;
+		for (size_t i = 0; i < size; i++) {
+			h ^= bytes[i];
+			h *= 1099511628211ULL;
+		}
+		return h;
+	}
+
+	// hashes the registered shaders until found
+	std::vector<uint8_t>* FindShader(uint64_t hash)
+	{
+		auto it = m_shadersByHash.find(hash);
+		if (it != m_shadersByHash.end())
+			return it->second;
+		for (auto& s : m_shaders) {
+			if (s.second.hashed)
+				continue;
+			s.second.hashed = true;
+			D3D12_SHADER_BYTECODE code = { s.second.bytes.data(), s.second.bytes.size() };
+			GFSDK_Aftermath_ShaderBinaryHash h;
+			if (GFSDK_Aftermath_GetShaderHash(GFSDK_Aftermath_Version_API, &code, &h) != GFSDK_Aftermath_Result_Success)
+				continue;
+			m_shadersByHash[h.hash] = &s.second.bytes;
+			if (h.hash == hash)
+				return &s.second.bytes;
+		}
+		return nullptr;
 	}
 
 	void OnCrashDump(const void* pGpuCrashDump, const uint32_t gpuCrashDumpSize)
@@ -207,10 +241,10 @@ private:
 			GFSDK_Aftermath_GpuCrashDump_ShaderInfo& shaderInfo = pShaderInfos[i];
 			GFSDK_Aftermath_ShaderBinaryHash hash;
 			GFSDK_Aftermath_GetShaderHashForShaderInfo(decoder, &shaderInfo, &hash);
-			auto itShader = m_shaders.find(hash.hash);
-			if (itShader != m_shaders.end())
+			std::vector<uint8_t>* pShader = FindShader(hash.hash);
+			if (pShader)
 			{
-				std::vector<uint8_t>& s = itShader->second;
+				std::vector<uint8_t>& s = *pShader;
 				std::ostringstream filename;
 				filename << "shader-"
 					<< std::hex
@@ -279,8 +313,22 @@ private:
 		m_shaderDebugInfo[identifier].swap(data);
 	}
 private:
+	struct ShaderKey {
+		uint64_t digest[2];
+		size_t size;
+		bool operator<(const ShaderKey& o) const {
+			if (digest[0] != o.digest[0]) return digest[0] < o.digest[0];
+			if (digest[1] != o.digest[1]) return digest[1] < o.digest[1];
+			return size < o.size;
+		}
+	};
+	struct ShaderData {
+		std::vector<uint8_t> bytes;
+		bool hashed = false;
+	};
 	std::mutex m_mutex;
-	std::map<uint64_t, std::vector<uint8_t>> m_shaders;
+	std::map<ShaderKey, ShaderData> m_shaders;
+	std::map<uint64_t, std::vector<uint8_t>*> m_shadersByHash;
 	std::map<GFSDK_Aftermath_ShaderDebugInfoIdentifier, std::vector<uint8_t>> m_shaderDebugInfo;
 #else
 #error GpuCrashTracker not implemented on this platform
