@@ -153,18 +153,52 @@ public:
 		hl_blocking(false);
 	}
 private:
+	// called for each pipeline : keyed by the digest of the DXIL container, the Aftermath hash is only computed on crash
 	void RegisterShader(const D3D12_SHADER_BYTECODE& shader)
 	{
 		if (shader.pShaderBytecode == nullptr)
 			return;
-		std::lock_guard<std::mutex> lock(m_mutex);
-		GFSDK_Aftermath_ShaderBinaryHash hash;
-		GFSDK_Aftermath_GetShaderHash(GFSDK_Aftermath_Version_API, &shader, &hash);
-		if (m_shaders.find(hash.hash) != m_shaders.end())
-			return;
-
 		const uint8_t* bytes = (const uint8_t*)shader.pShaderBytecode;
-		m_shaders[hash.hash].assign(bytes, bytes + shader.BytecodeLength);
+		ShaderKey key = { { 0, 0 }, shader.BytecodeLength };
+		if (shader.BytecodeLength >= 20)
+			memcpy(key.digest, bytes + 4, 16);
+		if (key.digest[0] == 0 && key.digest[1] == 0)
+			key.digest[0] = HashBytes(bytes, shader.BytecodeLength);
+		std::lock_guard<std::mutex> lock(m_mutex);
+		ShaderData& s = m_shaders[key];
+		if (s.bytes.empty())
+			s.bytes.assign(bytes, bytes + shader.BytecodeLength);
+	}
+
+	static uint64_t HashBytes(const uint8_t* bytes, size_t size)
+	{
+		uint64_t h = 14695981039346656037ULL;
+		for (size_t i = 0; i < size; i++) {
+			h ^= bytes[i];
+			h *= 1099511628211ULL;
+		}
+		return h;
+	}
+
+	// hashes the registered shaders until found
+	std::vector<uint8_t>* FindShader(uint64_t hash)
+	{
+		auto it = m_shadersByHash.find(hash);
+		if (it != m_shadersByHash.end())
+			return it->second;
+		for (auto& s : m_shaders) {
+			if (s.second.hashed)
+				continue;
+			s.second.hashed = true;
+			D3D12_SHADER_BYTECODE code = { s.second.bytes.data(), s.second.bytes.size() };
+			GFSDK_Aftermath_ShaderBinaryHash h;
+			if (GFSDK_Aftermath_GetShaderHash(GFSDK_Aftermath_Version_API, &code, &h) != GFSDK_Aftermath_Result_Success)
+				continue;
+			m_shadersByHash[h.hash] = &s.second.bytes;
+			if (h.hash == hash)
+				return &s.second.bytes;
+		}
+		return nullptr;
 	}
 
 	void OnCrashDump(const void* pGpuCrashDump, const uint32_t gpuCrashDumpSize)
@@ -207,10 +241,10 @@ private:
 			GFSDK_Aftermath_GpuCrashDump_ShaderInfo& shaderInfo = pShaderInfos[i];
 			GFSDK_Aftermath_ShaderBinaryHash hash;
 			GFSDK_Aftermath_GetShaderHashForShaderInfo(decoder, &shaderInfo, &hash);
-			auto itShader = m_shaders.find(hash.hash);
-			if (itShader != m_shaders.end())
+			std::vector<uint8_t>* pShader = FindShader(hash.hash);
+			if (pShader)
 			{
-				std::vector<uint8_t>& s = itShader->second;
+				std::vector<uint8_t>& s = *pShader;
 				std::ostringstream filename;
 				filename << "shader-"
 					<< std::hex
@@ -279,8 +313,22 @@ private:
 		m_shaderDebugInfo[identifier].swap(data);
 	}
 private:
+	struct ShaderKey {
+		uint64_t digest[2];
+		size_t size;
+		bool operator<(const ShaderKey& o) const {
+			if (digest[0] != o.digest[0]) return digest[0] < o.digest[0];
+			if (digest[1] != o.digest[1]) return digest[1] < o.digest[1];
+			return size < o.size;
+		}
+	};
+	struct ShaderData {
+		std::vector<uint8_t> bytes;
+		bool hashed = false;
+	};
 	std::mutex m_mutex;
-	std::map<uint64_t, std::vector<uint8_t>> m_shaders;
+	std::map<ShaderKey, ShaderData> m_shaders;
+	std::map<uint64_t, std::vector<uint8_t>*> m_shadersByHash;
 	std::map<GFSDK_Aftermath_ShaderDebugInfoIdentifier, std::vector<uint8_t>> m_shaderDebugInfo;
 #else
 #error GpuCrashTracker not implemented on this platform
@@ -1012,6 +1060,16 @@ HL_PRIM void HL_NAME(get_resource_allocation_info)( D3D12_RESOURCE_DESC *desc, D
 	*info = static_driver->device->GetResourceAllocationInfo(0, 1, desc);
 }
 
+HL_PRIM ID3D12Resource *HL_NAME(create_reserved_resource)( D3D12_RESOURCE_DESC *desc, D3D12_RESOURCE_STATES initialState, D3D12_CLEAR_VALUE *clearValue ) {
+	ID3D12Resource *res = NULL;
+	DXERR(static_driver->device->CreateReservedResource(desc, initialState, clearValue, IID_PPV_ARGS(&res)));
+	return res;
+}
+
+HL_PRIM void HL_NAME(get_resource_tiling)( ID3D12Resource *res, UINT *numTilesForEntireResource, D3D12_PACKED_MIP_INFO *packedMipDesc, D3D12_TILE_SHAPE *standardTileShapeForNonPackedMips, UINT *numSubresourceTilings, int firstSubresourceTilingToGet, D3D12_SUBRESOURCE_TILING *subresourceTilingsForNonPackedMips ) {
+	static_driver->device->GetResourceTiling(res, numTilesForEntireResource, packedMipDesc, standardTileShapeForNonPackedMips, numSubresourceTilings, firstSubresourceTilingToGet, subresourceTilingsForNonPackedMips);
+}
+
 HL_PRIM void HL_NAME(create_render_target_view)( ID3D12Resource *res, D3D12_RENDER_TARGET_VIEW_DESC *desc, D3D12_CPU_DESCRIPTOR_HANDLE descriptor ) {
 	static_driver->device->CreateRenderTargetView(res,desc,descriptor);
 }
@@ -1093,6 +1151,8 @@ DEFINE_PRIM(_RES, create_committed_resource, _STRUCT _I32 _STRUCT _I32 _STRUCT);
 DEFINE_PRIM(_RES, create_heap, _STRUCT);
 DEFINE_PRIM(_RES, create_placed_resource, _RES _I64 _STRUCT _I32 _STRUCT);
 DEFINE_PRIM(_VOID, get_resource_allocation_info, _STRUCT _STRUCT);
+DEFINE_PRIM(_RES, create_reserved_resource, _STRUCT _I32 _STRUCT);
+DEFINE_PRIM(_VOID, get_resource_tiling, _RES _REF(_I32) _STRUCT _STRUCT _REF(_I32) _I32 _ABSTRACT(hl_carray));
 DEFINE_PRIM(_RES, get_back_buffer, _I32);
 DEFINE_PRIM(_VOID, resource_release, _RES);
 DEFINE_PRIM(_VOID, resource_set_name, _RES _BYTES);
@@ -1207,6 +1267,16 @@ HL_PRIM ID3D12PipelineState *HL_NAME(create_graphics_pipeline_state)( D3D12_GRAP
 	return state;
 }
 
+HL_PRIM vbyte *HL_NAME(pipeline_state_get_cached_blob)( ID3D12PipelineState *state, int *size ) {
+	ID3DBlob *blob = NULL;
+	if( state->GetCachedBlob(&blob) != S_OK )
+		return NULL;
+	*size = (int)blob->GetBufferSize();
+	vbyte *bytes = hl_copy_bytes((vbyte*)blob->GetBufferPointer(), *size);
+	blob->Release();
+	return bytes;
+}
+
 HL_PRIM ID3D12PipelineState *HL_NAME(create_compute_pipeline_state)( D3D12_COMPUTE_PIPELINE_STATE_DESC *desc ) {
 	if (static_driver->gpuCrashTracker)
 		static_driver->gpuCrashTracker->OnCreateComputePipeline(desc);
@@ -1228,6 +1298,7 @@ DEFINE_PRIM(_BYTES, compiler_compile, _COMPILER _BYTES _BYTES _ARR _REF(_I32));
 DEFINE_PRIM(_BYTES, serialize_root_signature, _STRUCT _I32 _REF(_I32));
 DEFINE_PRIM(_RES, rootsignature_create, _BYTES _I32);
 DEFINE_PRIM(_RES, create_graphics_pipeline_state, _STRUCT);
+DEFINE_PRIM(_BYTES, pipeline_state_get_cached_blob, _RES _REF(_I32));
 DEFINE_PRIM(_RES, create_compute_pipeline_state, _STRUCT);
 DEFINE_PRIM(_RES, create_command_signature, _STRUCT _RES);
 
@@ -1362,6 +1433,10 @@ HL_PRIM int64 HL_NAME(command_queue_get_timestamp_frequency)(ID3D12CommandQueue*
 	UINT64 f = 0;
 	CHKERR(q->GetTimestampFrequency(&f));
 	return (int64)f;
+}
+
+HL_PRIM void HL_NAME(command_queue_update_tile_mappings)( ID3D12CommandQueue *q, ID3D12Resource *res, int numResourceRegions, D3D12_TILED_RESOURCE_COORDINATE *resourceRegionStartCoordinates, D3D12_TILE_REGION_SIZE *resourceRegionSizes, ID3D12Heap *heap, int numRanges, D3D12_TILE_RANGE_FLAGS *rangeFlags, UINT *heapRangeStartOffsets, UINT *rangeTileCounts, D3D12_TILE_MAPPING_FLAGS flags ) {
+	q->UpdateTileMappings(res, numResourceRegions, resourceRegionStartCoordinates, resourceRegionSizes, heap, numRanges, rangeFlags, heapRangeStartOffsets, rangeTileCounts, flags);
 }
 
 HL_PRIM ID3D12CommandAllocator *HL_NAME(command_allocator_create)( D3D12_COMMAND_LIST_TYPE type ) {
@@ -1538,6 +1613,7 @@ DEFINE_PRIM(_VOID, command_queue_present, _RES _BOOL);
 DEFINE_PRIM(_VOID, command_queue_suspend, _RES);
 DEFINE_PRIM(_VOID, command_queue_resume, _RES);
 DEFINE_PRIM(_I64, command_queue_get_timestamp_frequency, _RES);
+DEFINE_PRIM(_VOID, command_queue_update_tile_mappings, _RES _RES _I32 _ABSTRACT(hl_carray) _ABSTRACT(hl_carray) _RES _I32 _BYTES _BYTES _BYTES _I32);
 DEFINE_PRIM(_RES, command_allocator_create, _I32);
 DEFINE_PRIM(_VOID, command_allocator_reset, _RES);
 DEFINE_PRIM(_RES, command_list_create, _I32 _RES _RES);

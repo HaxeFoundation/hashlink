@@ -46,6 +46,9 @@ class Window {
 	public static inline var SDL_WINDOW_VULKAN             = 0x10000000;
 	public static inline var SDL_WINDOW_METAL              = 0x20000000;
 
+	// HL custom flags (reserved bits, not passed to SDL)
+	public static inline var HL_WINDOW_NO_ACTIVATE         = 0x08000000;
+
 	// SDL2 compatibility
 	public static inline var SDL_WINDOW_SHOWN              = 0x00000004; // SDL2 compat
 	public static inline var SDL_WINDOW_INPUT_GRABBED      = 0x00000100; // SDL2 compat

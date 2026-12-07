@@ -66,6 +66,17 @@ abstract GpuResource(Resource) {
 }
 
 abstract PipelineState(Resource) {
+	/**
+		The pipeline compiled by the driver : given back in `cachedPSO` on the next run, it skips that compilation.
+		Only valid for the same GPU and driver : creating a pipeline from a blob of another one fails.
+	**/
+	public function getCachedBlob() : haxe.io.Bytes {
+		var size = 0;
+		var bytes = get_cached_blob(cast this, size);
+		return bytes == null ? null : @:privateAccess new haxe.io.Bytes(bytes, size);
+	}
+	@:hlNative("?dx12","pipeline_state_get_cached_blob")
+	static function get_cached_blob( ps : PipelineState, size : hl.Ref<Int> ) : hl.Bytes { return null; }
 }
 
 @:forward(release)
@@ -86,6 +97,7 @@ abstract CommandQueue(Resource) {
 	public function resume() {}
 	@:hlNative("dx12","command_queue_get_timestamp_frequency")
 	public function getTimestampFrequency() : Int64 { return 0; }
+	public function updateTileMappings( res : GpuResource, numResourceRegions : Int, resourceRegionStartCoordinates : hl.CArray<TiledResourceCoordinate>, resourceRegionSizes : hl.CArray<TileRegionSize>, heap : Heap, numRanges : Int, rangeFlags : hl.BytesAccess<TileRangeFlags>, heapRangeStartOffsets : hl.BytesAccess<Int>, rangeTileCounts : hl.BytesAccess<Int>, flags : TileMappingFlags ) {}
 	static function create( type : CommandListType ) : Resource { return null; }
 }
 
@@ -1599,6 +1611,63 @@ abstract Heap(Resource) {
 	}
 }
 
+@:struct class PackedMipInfo {
+	public var numStandardMips : hl.UI8;
+	public var numPackedMips : hl.UI8;
+	public var numTilesForPackedMips : Int;
+	public var startTileIndexInOverallResource : Int;
+	public function new() {
+	}
+}
+
+@:struct class TileShape {
+	public var widthInTexels : Int;
+	public var heightInTexels : Int;
+	public var depthInTexels : Int;
+	public function new() {
+	}
+}
+
+@:struct class SubresourceTiling {
+	public var widthInTiles : Int;
+	public var heightInTiles : hl.UI16;
+	public var depthInTiles : hl.UI16;
+	public var startTileIndexInOverallResource : Int;
+	public function new() {
+	}
+}
+
+@:struct class TiledResourceCoordinate {
+	public var x : Int;
+	public var y : Int;
+	public var z : Int;
+	public var subresource : Int;
+	public function new() {
+	}
+}
+
+@:struct class TileRegionSize {
+	public var numTiles : Int;
+	public var useBox : Bool32;
+	public var width : Int;
+	public var height : hl.UI16;
+	public var depth : hl.UI16;
+	public function new() {
+	}
+}
+
+enum abstract TileRangeFlags(Int) {
+	var NONE = 0;
+	var NULL = 1;
+	var SKIP = 2;
+	var REUSE_SINGLE_TILE = 4;
+}
+
+enum abstract TileMappingFlags(Int) {
+	var NONE = 0;
+	var NO_HAZARD = 1;
+}
+
 enum abstract PredicationOp(Int) {
 	var EQUAL_ZERO = 0;
 	var NOT_EQUAL_ZERO = 1;
@@ -1790,6 +1859,13 @@ class Dx12 {
 	}
 
 	public static function getResourceAllocationInfo( desc : ResourceDesc, info : ResourceAllocationInfo ) {
+	}
+
+	public static function createReservedResource( desc : ResourceDesc, initialState : ResourceState, clearValue : ClearValue ) : GpuResource {
+		return null;
+	}
+
+	public static function getResourceTiling( res : GpuResource, numTilesForEntireResource : hl.Ref<Int>, packedMipDesc : PackedMipInfo, standardTileShapeForNonPackedMips : TileShape, numSubresourceTilings : hl.Ref<Int>, firstSubresourceTilingToGet : Int, subresourceTilingsForNonPackedMips : hl.CArray<SubresourceTiling> ) {
 	}
 
 	public static function createCommandSignature( desc : CommandSignatureDesc, root : RootSignature ) : CommandSignature {
