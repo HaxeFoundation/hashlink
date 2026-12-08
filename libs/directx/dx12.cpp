@@ -433,6 +433,20 @@ DEFINE_PRIM(_VOID, set_device, _DEVICE);
 DEFINE_PRIM(_VOID, set_factory, _FACTORY);
 DEFINE_PRIM(_VOID, set_swap_chain, _SWAPCHAIN);
 
+HL_PRIM int HL_NAME(release_swap_chain)() {
+#ifndef HL_XBS
+	dx_driver* drv = static_driver;
+	if( !drv->swapchain )
+		return -1;
+	ULONG refs = drv->swapchain->Release();
+	drv->swapchain = NULL;
+	return (int)refs;
+#else
+	return -1;
+#endif
+}
+DEFINE_PRIM(_I32, release_swap_chain, _NO_ARG);
+
 HL_PRIM void dx12_flush_messages();
 
 HL_PRIM void HL_NAME(suppress_debug_messages)(D3D12_INFO_QUEUE_FILTER* filter) {
@@ -779,6 +793,7 @@ HL_PRIM void HL_NAME(resize)( ID3D12CommandQueue* directQueue, int width, int he
 		drv->factory->CreateSwapChainForHwnd(directQueue,drv->wnd,&desc,NULL,NULL,&swapchain);
 		if( !swapchain ) CHKERR(E_INVALIDARG);
 		swapchain->QueryInterface(IID_PPV_ARGS(&drv->swapchain));
+		swapchain->Release();
 		drv->factory->MakeWindowAssociation(drv->wnd, DXGI_MWA_NO_ALT_ENTER);
 	}
 #else
