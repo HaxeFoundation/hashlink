@@ -54,13 +54,6 @@ jobs:
       if: matrix.build_system == 'vs2026'
       uses: microsoft/setup-msbuild@v3
 
-    - name: "Mac homebrew workaround"
-      if: matrix.target == 'darwin'
-      run: |
-        # see https://github.com/Homebrew/homebrew-core/issues/165793#issuecomment-1989441193
-        # see https://github.com/Homebrew/brew/blob/master/.github/workflows/tests.yml
-        brew unlink python && brew link --overwrite python
-
     - name: "Install: Required Dev Packages"
       run: |
         set -ex
@@ -296,23 +289,21 @@ jobs:
             ${{ env.WINDOWS_BUILD_FOLDER }}/hl.exe --version
             ;;
           make*)
-            if [[ ${{ matrix.architecture }} != arm64 ]]; then
-              ./hl --version
-              case ${{ matrix.target }} in
-                linux)  ldd -v ./hl ;;
-                darwin) otool -L ./hl ;;
-              esac
+            ./hl --version
+            case ${{ matrix.target }} in
+              linux)  ldd -v ./hl ;;
+              darwin) otool -L ./hl ;;
+            esac
 
-              haxe -hl hello.hl -cp other/tests -main HelloWorld -D interp \
-                ${{ matrix.architecture == 32 && '-D hl-legacy32' || '' }}
-              ./hl hello.hl
+            haxe -hl hello.hl -cp other/tests -main HelloWorld -D interp \
+              ${{ matrix.architecture == 32 && '-D hl-legacy32' || '' }}
+            ./hl hello.hl
 
-              # ensure the executable still works when installed globally
-              cp hello.hl /tmp
-              pushd /tmp
-              hl hello.hl
-              popd
-            fi
+            # ensure the executable still works when installed globally
+            cp hello.hl /tmp
+            pushd /tmp
+            hl hello.hl
+            popd
 
             haxe -hl src/_main.c -cp other/tests -main HelloWorld
             make hlc
@@ -473,9 +464,6 @@ jobs:
         os: [linux]
         architecture: [x86_64, arm64]
         include:
-        - architecture: arm64
-          test-flags: --skip-hl-jit # not yet supported
-
         - os: linux
           runner: ubuntu-24.04
           build_system: cmake
@@ -534,12 +522,7 @@ jobs:
         tar -xvzf hashlink-*.tar.gz
         cd $(echo hashlink-*/)
         sudo mkdir -p /usr/local/{bin,lib,include}
-        if [[ "${{ matrix.architecture }}" == "arm64" ]]; then
-          printf "#!/bin/sh\necho Jit is not supported on arm64\n" > /usr/local/bin/hl
-          chmod +x /usr/local/bin/hl
-        else
-          sudo cp hl /usr/local/bin/
-        fi
+        sudo cp hl /usr/local/bin/
         sudo cp libhl.* *.hdll /usr/local/lib/
         # cmake package already bundles shared third-party libs
         if [[ "${{ matrix.os }}-${{ matrix.build_system }}" == "darwin-cmake" ]]; then
@@ -554,7 +537,7 @@ jobs:
     - name: Install binary (Windows)
       if: matrix.os == 'windows'
       run: |
-        unzip hashlink-*.zip
+        7z x hashlink-*.zip
         echo $(cygpath -w $(pwd)/hashlink-*/) >> $GITHUB_PATH
 
     - name: Check binary
@@ -607,9 +590,6 @@ jobs:
         os: [darwin]
         architecture: [x86_64, arm64]
         include:
-        - architecture: arm64
-          test-flags: --skip-hl-jit # not yet supported
-
         - os: darwin
           runner: macos-15-intel
           build_system: cmake

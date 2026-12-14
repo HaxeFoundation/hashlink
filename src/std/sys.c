@@ -49,7 +49,7 @@
 typedef struct _stat64 pstat;
 #	define stat		_wstat64
 #	define unlink	_wunlink
-#	define rename	_wrename
+#	define rename(a,b)	!MoveFileExW(a,b,MOVEFILE_REPLACE_EXISTING|MOVEFILE_COPY_ALLOWED)
 #	define mkdir(path,mode)	_wmkdir(path)
 #	define rmdir	_wrmdir
 #else
