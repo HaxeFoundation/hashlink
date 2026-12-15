@@ -366,7 +366,7 @@ static LRESULT CALLBACK WndProc( HWND wnd, UINT umsg, WPARAM wparam, LPARAM lpar
 		int vk = (int)wparam;
 		// skip injected input (no scancode), IME (229 on down, real VK on up) and VK_PACKET (scancode is a character)
 		if( (sc & 0xFF) && vk != VK_PROCESSKEY && vk != VK_PACKET ) {
-			if( key_vk[sc] ) {
+			if( key_vk[sc] && key_vk[sc] != vk ) {
 				vk = key_vk[sc];
 				// bit 30 is per VK: clear when the VK changed while held
 				repeat = !up;
