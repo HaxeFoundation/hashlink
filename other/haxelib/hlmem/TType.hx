@@ -20,7 +20,7 @@ class TType {
 	public var parentClass : TType;
 
 	public var falsePositive = 0;
-	public var falsePositiveIndexes = [];
+	public var falsePositiveIndexes : Array<Int> = [];
 
 	public function new(tid, t, ?cl) {
 		this.tid = tid;
@@ -51,33 +51,44 @@ class TType {
 		ptrTags.set(p, ptrTags.get(p) | (1 << (pos & 7)));
 	}
 
-	function appendField( m : Memory, pos : Int, name : String, t : HLType ) {
-		switch( t ) {
-		case HPacked({ v : HStruct(p) }):
-			var all = [p];
-			while( p.tsuper != null ) {
-				switch( p.tsuper ) {
-				case HStruct(p2):
-					p = p2;
-					all.unshift(p2);
-				default:
-					throw "assert";
-				}
-			}
-			for( p in all )
-				for( f in p.fields )
-					pos = appendField(m, pos, name+"."+f.name, f.t);
-		case HPacked(_):
-			throw "assert";
-		default:
-			var size = m.typeSize(t);
-			pos = align(pos, size);
-			memFields[pos >> m.ptrBits] = m.getType(t);
-			memFieldsNames[pos >> m.ptrBits] = name;
-			if( t.isPtr() ) tagPtr(pos >> m.ptrBits);
-			pos += size;
+	function layoutObj( m : Memory, t : HLType, prefix : String, base : Int, record : Bool ) : { size : Int, pad : Int, largest : Int } {
+		var p = switch( t ) {
+		case HObj(p), HStruct(p): p;
+		default: throw "assert";
 		}
-		return pos;
+		var size, largest;
+		if( p.tsuper != null ) {
+			var l = layoutObj(m, p.tsuper, prefix, base, record);
+			size = l.size - l.pad;
+			largest = l.largest;
+		} else {
+			size = t.match(HStruct(_)) ? 0 : 1 << m.ptrBits; // type
+			largest = size;
+		}
+		for( f in p.fields ) {
+			switch( f.t ) {
+			case HPacked({ v : st }):
+				var l = layoutObj(m, st, prefix + f.name + ".", 0, false);
+				if( l.largest > 0 && size % l.largest != 0 )
+					size += l.largest - size % l.largest;
+				if( l.largest > largest ) largest = l.largest;
+				if( record ) layoutObj(m, st, prefix + f.name + ".", base + size, true);
+				size += l.size;
+			default:
+				var sz = m.typeSize(f.t);
+				size = align(size, sz);
+				if( record && sz > 0 ) {
+					var pos = base + size;
+					memFields[pos >> m.ptrBits] = m.getType(f.t);
+					memFieldsNames[pos >> m.ptrBits] = prefix + f.name;
+					if( f.t.isPtr() ) tagPtr(pos >> m.ptrBits);
+				}
+				size += sz;
+				if( sz > largest ) largest = sz;
+			}
+		}
+		var pad = largest > 0 && size % largest != 0 ? largest - size % largest : 0;
+		return { size : size + pad, pad : pad, largest : largest };
 	}
 
 	public function buildTypes( m : Memory, tvoid : TType ) {
@@ -99,24 +110,11 @@ class TType {
 		}
 
 		switch( t ) {
-		case HObj(p), HStruct(p):
-			var protos = [p];
-			while( p.tsuper != null )
-				switch( p.tsuper ) {
-				case HObj(p2), HStruct(p2):
-					protos.unshift(p2);
-					p = p2;
-				default:
-				}
-
+		case HObj(_), HStruct(_):
 			memFields = [];
 			memFieldsNames = [];
-
-			var pos = t.match(HStruct(_)) ? 0 : 1 << m.ptrBits; // type
-			for( p in protos )
-				for( f in p.fields )
-					pos = appendField(m, pos, f.name, f.t);
-			fill(memFields, pos);
+			var l = layoutObj(m, t, "", 0, true);
+			fill(memFields, l.size - l.pad);
 		case HEnum(e):
 			constructs = [];
 			for( c in e.constructs ) {
@@ -167,7 +165,7 @@ class TType {
 	}
 
 	inline function align(pos, size) {
-		var d = pos & (size - 1);
+		var d = size <= 1 ? 0 : pos & (size - 1);
 		if( d != 0 ) pos += size - d;
 		return pos;
 	}

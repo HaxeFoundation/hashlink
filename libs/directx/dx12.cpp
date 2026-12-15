@@ -71,6 +71,7 @@ enum DriverInitFlag {
 	DEBUG                    = 1 << 0,
 	GPU_BASED_VALIDATION     = 1 << 1,
 	BREAK_ON_ERROR           = 1 << 2,
+	DRED                     = 1 << 3,
 };
 
 class GpuCrashTracker {
@@ -152,18 +153,52 @@ public:
 		hl_blocking(false);
 	}
 private:
+	// called for each pipeline : keyed by the digest of the DXIL container, the Aftermath hash is only computed on crash
 	void RegisterShader(const D3D12_SHADER_BYTECODE& shader)
 	{
 		if (shader.pShaderBytecode == nullptr)
 			return;
-		std::lock_guard<std::mutex> lock(m_mutex);
-		GFSDK_Aftermath_ShaderBinaryHash hash;
-		GFSDK_Aftermath_GetShaderHash(GFSDK_Aftermath_Version_API, &shader, &hash);
-		if (m_shaders.find(hash.hash) != m_shaders.end())
-			return;
-
 		const uint8_t* bytes = (const uint8_t*)shader.pShaderBytecode;
-		m_shaders[hash.hash].assign(bytes, bytes + shader.BytecodeLength);
+		ShaderKey key = { { 0, 0 }, shader.BytecodeLength };
+		if (shader.BytecodeLength >= 20)
+			memcpy(key.digest, bytes + 4, 16);
+		if (key.digest[0] == 0 && key.digest[1] == 0)
+			key.digest[0] = HashBytes(bytes, shader.BytecodeLength);
+		std::lock_guard<std::mutex> lock(m_mutex);
+		ShaderData& s = m_shaders[key];
+		if (s.bytes.empty())
+			s.bytes.assign(bytes, bytes + shader.BytecodeLength);
+	}
+
+	static uint64_t HashBytes(const uint8_t* bytes, size_t size)
+	{
+		uint64_t h = 14695981039346656037ULL;
+		for (size_t i = 0; i < size; i++) {
+			h ^= bytes[i];
+			h *= 1099511628211ULL;
+		}
+		return h;
+	}
+
+	// hashes the registered shaders until found
+	std::vector<uint8_t>* FindShader(uint64_t hash)
+	{
+		auto it = m_shadersByHash.find(hash);
+		if (it != m_shadersByHash.end())
+			return it->second;
+		for (auto& s : m_shaders) {
+			if (s.second.hashed)
+				continue;
+			s.second.hashed = true;
+			D3D12_SHADER_BYTECODE code = { s.second.bytes.data(), s.second.bytes.size() };
+			GFSDK_Aftermath_ShaderBinaryHash h;
+			if (GFSDK_Aftermath_GetShaderHash(GFSDK_Aftermath_Version_API, &code, &h) != GFSDK_Aftermath_Result_Success)
+				continue;
+			m_shadersByHash[h.hash] = &s.second.bytes;
+			if (h.hash == hash)
+				return &s.second.bytes;
+		}
+		return nullptr;
 	}
 
 	void OnCrashDump(const void* pGpuCrashDump, const uint32_t gpuCrashDumpSize)
@@ -191,7 +226,7 @@ private:
 		uint32_t shaderCount = 0;
 		GFSDK_Aftermath_GpuCrashDump_GetActiveShadersInfoCount(decoder, &shaderCount);
 
-		if (shaderCount == 0 && !HasFault(decoder)) {
+		if (shaderCount == 0 && !HasInfo(decoder)) {
 			GFSDK_Aftermath_GpuCrashDump_DestroyDecoder(decoder);
 			if (on_unregistered_thread)
 				hl_unregister_thread();
@@ -206,10 +241,10 @@ private:
 			GFSDK_Aftermath_GpuCrashDump_ShaderInfo& shaderInfo = pShaderInfos[i];
 			GFSDK_Aftermath_ShaderBinaryHash hash;
 			GFSDK_Aftermath_GetShaderHashForShaderInfo(decoder, &shaderInfo, &hash);
-			auto itShader = m_shaders.find(hash.hash);
-			if (itShader != m_shaders.end())
+			std::vector<uint8_t>* pShader = FindShader(hash.hash);
+			if (pShader)
 			{
-				std::vector<uint8_t>& s = itShader->second;
+				std::vector<uint8_t>& s = *pShader;
 				std::ostringstream filename;
 				filename << "shader-"
 					<< std::hex
@@ -244,22 +279,13 @@ private:
 			hl_unregister_thread();
 	}
 
-	static bool HasFault(GFSDK_Aftermath_GpuCrashDump_Decoder decoder)
+	static bool HasInfo(GFSDK_Aftermath_GpuCrashDump_Decoder decoder)
 	{
 		GFSDK_Aftermath_GpuCrashDump_PageFaultInfo pageFault;
 		if (GFSDK_Aftermath_GpuCrashDump_GetPageFaultInfo(decoder, &pageFault) == GFSDK_Aftermath_Result_Success)
 			return true;
-		GFSDK_Aftermath_GpuCrashDump_DeviceInfo device;
-		if (GFSDK_Aftermath_GpuCrashDump_GetDeviceInfo(decoder, &device) != GFSDK_Aftermath_Result_Success)
-			return false;
-		switch (device.status) {
-		case GFSDK_Aftermath_Device_Status_OutOfMemory:
-		case GFSDK_Aftermath_Device_Status_PageFault:
-		case GFSDK_Aftermath_Device_Status_DmaFault:
-			return true;
-		default:
-			return false;
-		}
+		uint32_t markerCount = 0;
+		return GFSDK_Aftermath_GpuCrashDump_GetEventMarkersInfoCount(decoder, &markerCount) == GFSDK_Aftermath_Result_Success && markerCount > 0;
 	}
 
 	void OnCrashFile(const char* path, const void* pData, uint32_t size, bool last = false)
@@ -287,8 +313,22 @@ private:
 		m_shaderDebugInfo[identifier].swap(data);
 	}
 private:
+	struct ShaderKey {
+		uint64_t digest[2];
+		size_t size;
+		bool operator<(const ShaderKey& o) const {
+			if (digest[0] != o.digest[0]) return digest[0] < o.digest[0];
+			if (digest[1] != o.digest[1]) return digest[1] < o.digest[1];
+			return size < o.size;
+		}
+	};
+	struct ShaderData {
+		std::vector<uint8_t> bytes;
+		bool hashed = false;
+	};
 	std::mutex m_mutex;
-	std::map<uint64_t, std::vector<uint8_t>> m_shaders;
+	std::map<ShaderKey, ShaderData> m_shaders;
+	std::map<uint64_t, std::vector<uint8_t>*> m_shadersByHash;
 	std::map<GFSDK_Aftermath_ShaderDebugInfoIdentifier, std::vector<uint8_t>> m_shaderDebugInfo;
 #else
 #error GpuCrashTracker not implemented on this platform
@@ -393,6 +433,20 @@ DEFINE_PRIM(_VOID, set_device, _DEVICE);
 DEFINE_PRIM(_VOID, set_factory, _FACTORY);
 DEFINE_PRIM(_VOID, set_swap_chain, _SWAPCHAIN);
 
+HL_PRIM int HL_NAME(release_swap_chain)() {
+#ifndef HL_XBS
+	dx_driver* drv = static_driver;
+	if( !drv->swapchain )
+		return -1;
+	ULONG refs = drv->swapchain->Release();
+	drv->swapchain = NULL;
+	return (int)refs;
+#else
+	return -1;
+#endif
+}
+DEFINE_PRIM(_I32, release_swap_chain, _NO_ARG);
+
 HL_PRIM void dx12_flush_messages();
 
 HL_PRIM void HL_NAME(suppress_debug_messages)(D3D12_INFO_QUEUE_FILTER* filter) {
@@ -403,11 +457,140 @@ HL_PRIM void HL_NAME(suppress_debug_messages)(D3D12_INFO_QUEUE_FILTER* filter) {
 #endif
 }
 
+#ifndef HL_XBS
+static ID3D12Device *crash_reported_device = NULL;
+
+static const char *DRED_OPS[] = {
+	"SetMarker", "BeginEvent", "EndEvent", "DrawInstanced", "DrawIndexedInstanced", "ExecuteIndirect", "Dispatch",
+	"CopyBufferRegion", "CopyTextureRegion", "CopyResource", "CopyTiles", "ResolveSubresource", "ClearRenderTargetView",
+	"ClearUnorderedAccessView", "ClearDepthStencilView", "ResourceBarrier", "ExecuteBundle", "Present", "ResolveQueryData",
+	"BeginSubmission", "EndSubmission", "DecodeFrame", "ProcessFrames", "AtomicCopyBufferUint", "AtomicCopyBufferUint64",
+	"ResolveSubresourceRegion", "WriteBufferImmediate", "DecodeFrame1", "SetProtectedResourceSession", "DecodeFrame2",
+	"ProcessFrames1", "BuildRaytracingAccelerationStructure", "EmitRaytracingAccelerationStructurePostbuildInfo",
+	"CopyRaytracingAccelerationStructure", "DispatchRays", "InitializeMetaCommand", "ExecuteMetaCommand", "EstimateMotion",
+	"ResolveMotionVectorHeap", "SetPipelineState1", "InitializeExtensionCommand", "ExecuteExtensionCommand", "DispatchMesh",
+	"EncodeFrame", "ResolveEncoderOutputMetadata", "Barrier", "BeginCommandList", "DispatchGraph", "SetProgram",
+};
+
+static const wchar_t *dred_context( const D3D12_AUTO_BREADCRUMB_NODE1 *n, UINT index ) {
+	for( UINT i = 0; i < n->BreadcrumbContextsCount; i++ )
+		if( n->pBreadcrumbContexts[i].BreadcrumbIndex == index )
+			return n->pBreadcrumbContexts[i].pContextString;
+	return NULL;
+}
+
+static char report_buf[16384];
+static int report_len;
+
+static void report( const char *fmt, ... ) {
+	int max = sizeof(report_buf) - report_len;
+	if( max <= 1 ) return;
+	int n = snprintf(report_buf + report_len, max, "[pid %u] ", GetCurrentProcessId());
+	report_len += n < max ? n : max - 1;
+	max = sizeof(report_buf) - report_len;
+	va_list args;
+	va_start(args, fmt);
+	n = vsnprintf(report_buf + report_len, max, fmt, args);
+	va_end(args);
+	if( n > 0 ) report_len += n < max ? n : max - 1;
+}
+
+static void dump_device_removed( HRESULT err, HRESULT reason, int line ) {
+	if( crash_reported_device == static_driver->device )
+		return;
+	crash_reported_device = static_driver->device;
+	const char *rname =
+		reason == DXGI_ERROR_DEVICE_HUNG ? "DEVICE_HUNG: this process's GPU work timed out" :
+		reason == DXGI_ERROR_DEVICE_RESET ? "DEVICE_RESET: GPU reset caused by another process" :
+		reason == DXGI_ERROR_DEVICE_REMOVED ? "DEVICE_REMOVED" :
+		reason == DXGI_ERROR_DRIVER_INTERNAL_ERROR ? "DRIVER_INTERNAL_ERROR" :
+		reason == DXGI_ERROR_INVALID_CALL ? "INVALID_CALL" : "?";
+	report_len = 0;
+	report("DX12 device lost: error %X at line %d, removed reason %X %s\n", (DWORD)err, line, (DWORD)reason, rname);
+
+	DXGI_QUERY_VIDEO_MEMORY_INFO mem;
+	if( SUCCEEDED(static_driver->adapter->QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &mem)) )
+		report("Local video memory: usage %lluMB / budget %lluMB\n", mem.CurrentUsage >> 20, mem.Budget >> 20);
+	if( SUCCEEDED(static_driver->adapter->QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_NON_LOCAL, &mem)) )
+		report("Non local video memory: usage %lluMB / budget %lluMB\n", mem.CurrentUsage >> 20, mem.Budget >> 20);
+
+	ID3D12DeviceRemovedExtendedData1 *dred;
+	if( SUCCEEDED(static_driver->device->QueryInterface(IID_PPV_ARGS(&dred))) ) {
+		D3D12_DRED_AUTO_BREADCRUMBS_OUTPUT1 bc;
+		if( SUCCEEDED(dred->GetAutoBreadcrumbsOutput1(&bc)) ) {
+			bool any = false;
+			for( const D3D12_AUTO_BREADCRUMB_NODE1 *n = bc.pHeadAutoBreadcrumbNode; n; n = n->pNext ) {
+				UINT count = n->BreadcrumbCount;
+				UINT done = n->pLastBreadcrumbValue ? *n->pLastBreadcrumbValue : 0;
+				if( done >= count ) continue;
+				any = true;
+				report("Command list %S on queue %S: %u/%u ops completed\n", n->pCommandListDebugNameW, n->pCommandQueueDebugNameW, done, count);
+				const wchar_t *stack[32];
+				int depth = 0;
+				for( UINT i = 0; i < done; i++ ) {
+					D3D12_AUTO_BREADCRUMB_OP op = n->pCommandHistory[i];
+					if( op == D3D12_AUTO_BREADCRUMB_OP_BEGINEVENT ) {
+						if( depth < 32 ) stack[depth] = dred_context(n, i);
+						depth++;
+					} else if( op == D3D12_AUTO_BREADCRUMB_OP_ENDEVENT && depth > 0 )
+						depth--;
+				}
+				for( int i = 0; i < depth && i < 32; i++ )
+					report("  in event %S\n", stack[i]);
+				UINT first = done > 20 ? done - 20 : 0;
+				UINT last = done + 5 < count ? done + 5 : count;
+				for( UINT i = first; i < last; i++ ) {
+					UINT op = n->pCommandHistory[i];
+					const wchar_t *ctx = dred_context(n, i);
+					const char *mark = i == done ? "->" : "  ";
+					if( op < sizeof(DRED_OPS) / sizeof(DRED_OPS[0]) )
+						report("  %s %u %s %S\n", mark, i, DRED_OPS[op], ctx ? ctx : L"");
+					else
+						report("  %s %u op#%u %S\n", mark, i, op, ctx ? ctx : L"");
+				}
+			}
+			if( !any )
+				report("DRED: all command lists completed\n");
+		} else
+			report("DRED breadcrumbs not available, set DX12Driver.DRED = true\n");
+		D3D12_DRED_PAGE_FAULT_OUTPUT1 pf;
+		if( SUCCEEDED(dred->GetPageFaultAllocationOutput1(&pf)) && pf.PageFaultVA ) {
+			report("Page fault at GPU VA 0x%llX\n", pf.PageFaultVA);
+			for( const D3D12_DRED_ALLOCATION_NODE1 *a = pf.pHeadExistingAllocationNode; a; a = a->pNext )
+				report("  live allocation %S (type %d)\n", a->ObjectNameW, a->AllocationType);
+			for( const D3D12_DRED_ALLOCATION_NODE1 *a = pf.pHeadRecentFreedAllocationNode; a; a = a->pNext )
+				report("  freed allocation %S (type %d)\n", a->ObjectNameW, a->AllocationType);
+		}
+		dred->Release();
+	}
+	fwrite(report_buf, 1, report_len, stdout);
+	fflush(stdout);
+}
+#endif
+
 static void ReportDxError( HRESULT err, int line ) {
 	dx12_flush_messages();
-	if( (err == DXGI_ERROR_DEVICE_REMOVED || err == DXGI_ERROR_DEVICE_HUNG || err == DXGI_ERROR_DEVICE_RESET) && GpuCrashTracker::s_instance )
-		GpuCrashTracker::s_instance->WaitCrashDump();
-	hl_error("DXERROR %X line %d",(DWORD)err,line);
+	HRESULT reason = S_OK;
+	if( err == DXGI_ERROR_DEVICE_REMOVED || err == DXGI_ERROR_DEVICE_HUNG || err == DXGI_ERROR_DEVICE_RESET ) {
+		if( GpuCrashTracker::s_instance )
+			GpuCrashTracker::s_instance->WaitCrashDump();
+#ifndef HL_XBS
+		if( static_driver && static_driver->device ) {
+			reason = static_driver->device->GetDeviceRemovedReason();
+			if( reason != S_OK )
+				dump_device_removed(err, reason, line);
+		}
+#endif
+	}
+#ifndef HL_XBS
+	if( reason != S_OK )
+		hl_error("DXERROR %X line %d, removed reason %X\n%s",(DWORD)err,line,(DWORD)reason,hl_to_utf16(report_buf));
+#else
+	if( reason != S_OK )
+		hl_error("DXERROR %X line %d, removed reason %X",(DWORD)err,line,(DWORD)reason);
+#endif
+	else
+		hl_error("DXERROR %X line %d",(DWORD)err,line);
 }
 
 static void OnDebugMessage(
@@ -477,6 +660,16 @@ HL_PRIM dx_driver *HL_NAME(create)( HWND window, DriverInitFlag flags, uchar *de
 	}
 
 #ifndef HL_XBS
+	if( flags & DRED ) {
+		ID3D12DeviceRemovedExtendedDataSettings1 *dred;
+		if( SUCCEEDED(D3D12GetDebugInterface(IID_PPV_ARGS(&dred))) ) {
+			dred->SetAutoBreadcrumbsEnablement(D3D12_DRED_ENABLEMENT_FORCED_ON);
+			dred->SetPageFaultEnablement(D3D12_DRED_ENABLEMENT_FORCED_ON);
+			dred->SetBreadcrumbContextEnablement(D3D12_DRED_ENABLEMENT_FORCED_ON);
+			dred->Release();
+		}
+	}
+
 	CHKERR(CreateDXGIFactory2(dxgiFlags, IID_PPV_ARGS(&drv->factory)));
 
 	UINT index = 0;
@@ -503,6 +696,7 @@ HL_PRIM dx_driver *HL_NAME(create)( HWND window, DriverInitFlag flags, uchar *de
 	if( !drv->device )
 		return NULL;
 	drv->device->SetName(L"HL_DX12");
+	crash_reported_device = NULL;
 	if( drv->debug ) {
 		CHKERR(drv->device->QueryInterface(IID_PPV_ARGS(&drv->debugDevice)));
 		CHKERR(drv->device->QueryInterface(IID_PPV_ARGS(&drv->infoQueue)));
@@ -599,6 +793,7 @@ HL_PRIM void HL_NAME(resize)( ID3D12CommandQueue* directQueue, int width, int he
 		drv->factory->CreateSwapChainForHwnd(directQueue,drv->wnd,&desc,NULL,NULL,&swapchain);
 		if( !swapchain ) CHKERR(E_INVALIDARG);
 		swapchain->QueryInterface(IID_PPV_ARGS(&drv->swapchain));
+		swapchain->Release();
 		drv->factory->MakeWindowAssociation(drv->wnd, DXGI_MWA_NO_ALT_ENTER);
 	}
 #else
@@ -880,6 +1075,16 @@ HL_PRIM void HL_NAME(get_resource_allocation_info)( D3D12_RESOURCE_DESC *desc, D
 	*info = static_driver->device->GetResourceAllocationInfo(0, 1, desc);
 }
 
+HL_PRIM ID3D12Resource *HL_NAME(create_reserved_resource)( D3D12_RESOURCE_DESC *desc, D3D12_RESOURCE_STATES initialState, D3D12_CLEAR_VALUE *clearValue ) {
+	ID3D12Resource *res = NULL;
+	DXERR(static_driver->device->CreateReservedResource(desc, initialState, clearValue, IID_PPV_ARGS(&res)));
+	return res;
+}
+
+HL_PRIM void HL_NAME(get_resource_tiling)( ID3D12Resource *res, UINT *numTilesForEntireResource, D3D12_PACKED_MIP_INFO *packedMipDesc, D3D12_TILE_SHAPE *standardTileShapeForNonPackedMips, UINT *numSubresourceTilings, int firstSubresourceTilingToGet, D3D12_SUBRESOURCE_TILING *subresourceTilingsForNonPackedMips ) {
+	static_driver->device->GetResourceTiling(res, numTilesForEntireResource, packedMipDesc, standardTileShapeForNonPackedMips, numSubresourceTilings, firstSubresourceTilingToGet, subresourceTilingsForNonPackedMips);
+}
+
 HL_PRIM void HL_NAME(create_render_target_view)( ID3D12Resource *res, D3D12_RENDER_TARGET_VIEW_DESC *desc, D3D12_CPU_DESCRIPTOR_HANDLE descriptor ) {
 	static_driver->device->CreateRenderTargetView(res,desc,descriptor);
 }
@@ -947,8 +1152,8 @@ HL_PRIM void HL_NAME(copy_descriptors_simple)(int numDescriptors, D3D12_CPU_DESC
 	static_driver->device->CopyDescriptorsSimple(numDescriptors, dstCpuAddress, srcCpuAddress, heapType);
 }
 
-HL_PRIM void HL_NAME(check_feature_support)(D3D12_FEATURE feature, void* data, int dataSize) {
-	static_driver->device->CheckFeatureSupport(feature, &data, dataSize);
+HL_PRIM bool HL_NAME(check_feature_support)(D3D12_FEATURE feature, void* data, int dataSize) {
+	return SUCCEEDED(static_driver->device->CheckFeatureSupport(feature, data, dataSize));
 }
 
 DEFINE_PRIM(_VOID, create_render_target_view, _RES _STRUCT _I64);
@@ -961,6 +1166,8 @@ DEFINE_PRIM(_RES, create_committed_resource, _STRUCT _I32 _STRUCT _I32 _STRUCT);
 DEFINE_PRIM(_RES, create_heap, _STRUCT);
 DEFINE_PRIM(_RES, create_placed_resource, _RES _I64 _STRUCT _I32 _STRUCT);
 DEFINE_PRIM(_VOID, get_resource_allocation_info, _STRUCT _STRUCT);
+DEFINE_PRIM(_RES, create_reserved_resource, _STRUCT _I32 _STRUCT);
+DEFINE_PRIM(_VOID, get_resource_tiling, _RES _REF(_I32) _STRUCT _STRUCT _REF(_I32) _I32 _ABSTRACT(hl_carray));
 DEFINE_PRIM(_RES, get_back_buffer, _I32);
 DEFINE_PRIM(_VOID, resource_release, _RES);
 DEFINE_PRIM(_VOID, resource_set_name, _RES _BYTES);
@@ -971,7 +1178,7 @@ DEFINE_PRIM(_I64, get_required_intermediate_size, _RES _I32 _I32);
 DEFINE_PRIM(_BOOL, update_sub_resource, _RES _RES _RES _I64 _I32 _I32 _STRUCT);
 DEFINE_PRIM(_VOID, get_copyable_footprints, _STRUCT _I32 _I32 _I64 _STRUCT _BYTES _BYTES _BYTES);
 DEFINE_PRIM(_VOID, copy_descriptors_simple, _I32 _I64 _I64 _I32);
-DEFINE_PRIM(_VOID, check_feature_support, _I32 _BYTES _I32);
+DEFINE_PRIM(_BOOL, check_feature_support, _I32 _BYTES _I32);
 
 // ---- SHADERS
 
@@ -1075,6 +1282,16 @@ HL_PRIM ID3D12PipelineState *HL_NAME(create_graphics_pipeline_state)( D3D12_GRAP
 	return state;
 }
 
+HL_PRIM vbyte *HL_NAME(pipeline_state_get_cached_blob)( ID3D12PipelineState *state, int *size ) {
+	ID3DBlob *blob = NULL;
+	if( state->GetCachedBlob(&blob) != S_OK )
+		return NULL;
+	*size = (int)blob->GetBufferSize();
+	vbyte *bytes = hl_copy_bytes((vbyte*)blob->GetBufferPointer(), *size);
+	blob->Release();
+	return bytes;
+}
+
 HL_PRIM ID3D12PipelineState *HL_NAME(create_compute_pipeline_state)( D3D12_COMPUTE_PIPELINE_STATE_DESC *desc ) {
 	if (static_driver->gpuCrashTracker)
 		static_driver->gpuCrashTracker->OnCreateComputePipeline(desc);
@@ -1096,6 +1313,7 @@ DEFINE_PRIM(_BYTES, compiler_compile, _COMPILER _BYTES _BYTES _ARR _REF(_I32));
 DEFINE_PRIM(_BYTES, serialize_root_signature, _STRUCT _I32 _REF(_I32));
 DEFINE_PRIM(_RES, rootsignature_create, _BYTES _I32);
 DEFINE_PRIM(_RES, create_graphics_pipeline_state, _STRUCT);
+DEFINE_PRIM(_BYTES, pipeline_state_get_cached_blob, _RES _REF(_I32));
 DEFINE_PRIM(_RES, create_compute_pipeline_state, _STRUCT);
 DEFINE_PRIM(_RES, create_command_signature, _STRUCT _RES);
 
@@ -1230,6 +1448,10 @@ HL_PRIM int64 HL_NAME(command_queue_get_timestamp_frequency)(ID3D12CommandQueue*
 	UINT64 f = 0;
 	CHKERR(q->GetTimestampFrequency(&f));
 	return (int64)f;
+}
+
+HL_PRIM void HL_NAME(command_queue_update_tile_mappings)( ID3D12CommandQueue *q, ID3D12Resource *res, int numResourceRegions, D3D12_TILED_RESOURCE_COORDINATE *resourceRegionStartCoordinates, D3D12_TILE_REGION_SIZE *resourceRegionSizes, ID3D12Heap *heap, int numRanges, D3D12_TILE_RANGE_FLAGS *rangeFlags, UINT *heapRangeStartOffsets, UINT *rangeTileCounts, D3D12_TILE_MAPPING_FLAGS flags ) {
+	q->UpdateTileMappings(res, numResourceRegions, resourceRegionStartCoordinates, resourceRegionSizes, heap, numRanges, rangeFlags, heapRangeStartOffsets, rangeTileCounts, flags);
 }
 
 HL_PRIM ID3D12CommandAllocator *HL_NAME(command_allocator_create)( D3D12_COMMAND_LIST_TYPE type ) {
@@ -1406,6 +1628,7 @@ DEFINE_PRIM(_VOID, command_queue_present, _RES _BOOL);
 DEFINE_PRIM(_VOID, command_queue_suspend, _RES);
 DEFINE_PRIM(_VOID, command_queue_resume, _RES);
 DEFINE_PRIM(_I64, command_queue_get_timestamp_frequency, _RES);
+DEFINE_PRIM(_VOID, command_queue_update_tile_mappings, _RES _RES _I32 _ABSTRACT(hl_carray) _ABSTRACT(hl_carray) _RES _I32 _BYTES _BYTES _BYTES _I32);
 DEFINE_PRIM(_RES, command_allocator_create, _I32);
 DEFINE_PRIM(_VOID, command_allocator_reset, _RES);
 DEFINE_PRIM(_RES, command_list_create, _I32 _RES _RES);
@@ -1477,3 +1700,54 @@ HL_PRIM void HL_NAME(set_gpu_crash_handler)(vclosure* c)
 }
 
 DEFINE_PRIM(_VOID, set_gpu_crash_handler, _FUN(_VOID, _BYTES _BYTES _I32 _BOOL));
+
+typedef struct {
+#ifdef HL_AFTERMATH
+	GFSDK_Aftermath_ContextHandle handle;
+	std::string path;
+	std::vector<size_t> stack;
+#endif
+} dx_aftermath_context;
+
+HL_PRIM dx_aftermath_context *HL_NAME(aftermath_create_context)( ID3D12GraphicsCommandList *l ) {
+#ifdef HL_AFTERMATH
+	if( !static_driver || !static_driver->gpuCrashTracker )
+		return NULL;
+	GFSDK_Aftermath_ContextHandle handle;
+	if( GFSDK_Aftermath_DX12_CreateContextHandle(l, &handle) != GFSDK_Aftermath_Result_Success )
+		return NULL;
+	dx_aftermath_context *ctx = new dx_aftermath_context();
+	ctx->handle = handle;
+	return ctx;
+#else
+	return NULL;
+#endif
+}
+
+HL_PRIM void HL_NAME(aftermath_begin_event)( dx_aftermath_context *ctx, const wchar_t *name ) {
+#ifdef HL_AFTERMATH
+	ctx->stack.push_back(ctx->path.size());
+	if( !ctx->path.empty() )
+		ctx->path += '/';
+	char buf[256];
+	int len = WideCharToMultiByte(CP_UTF8, 0, name, -1, buf, sizeof(buf), NULL, NULL);
+	if( len > 0 )
+		ctx->path.append(buf, len - 1);
+	GFSDK_Aftermath_SetEventMarker(ctx->handle, ctx->path.c_str(), (uint32_t)ctx->path.size() + 1);
+#endif
+}
+
+HL_PRIM void HL_NAME(aftermath_end_event)( dx_aftermath_context *ctx ) {
+#ifdef HL_AFTERMATH
+	if( ctx->stack.empty() )
+		return;
+	ctx->path.resize(ctx->stack.back());
+	ctx->stack.pop_back();
+	GFSDK_Aftermath_SetEventMarker(ctx->handle, ctx->path.c_str(), (uint32_t)ctx->path.size() + 1);
+#endif
+}
+
+#define _AFTERMATH_CTX _ABSTRACT(dx_aftermath_context)
+DEFINE_PRIM(_AFTERMATH_CTX, aftermath_create_context, _RES);
+DEFINE_PRIM(_VOID, aftermath_begin_event, _AFTERMATH_CTX _BYTES);
+DEFINE_PRIM(_VOID, aftermath_end_event, _AFTERMATH_CTX);

@@ -113,7 +113,10 @@ HL_API bool hl_debug_read( int pid, vbyte *addr, vbyte *buffer, int size ) {
 	return mdbg_read_memory(pid, addr, buffer, size);
 #	elif defined(USE_PTRACE)
 	while( size ) {
+		errno = 0;
 		long v = ptrace(PTRACE_PEEKDATA,pid,addr,0);
+		if( v == -1 && errno )
+			return false;
 		if( size >= sizeof(long) )
 			*(long*)buffer = v;
 		else {
@@ -138,11 +141,10 @@ HL_API bool hl_debug_write( int pid, vbyte *addr, vbyte *buffer, int size ) {
 #	elif defined(USE_PTRACE)
 	while( size ) {
 		int sz = size >= sizeof(long) ? sizeof(long) : size;
-		long v = *(long*)buffer;
-		if( sz != sizeof(long) ) {
-			long cur = ptrace(PTRACE_PEEKDATA,pid,addr);
-			memcpy((char*)&v+sz,(char*)&cur+sz,sizeof(long)-sz);
-		}
+		long v = 0;
+		if( sz != sizeof(long) )
+			v = ptrace(PTRACE_PEEKDATA,pid,addr);
+		memcpy(&v,buffer,sz);
 		if( ptrace(PTRACE_POKEDATA,pid,addr,v) < 0 )
 			return false;
 		addr += sz;
@@ -254,12 +256,16 @@ HL_API int hl_debug_wait( int pid, int *thread, int timeout ) {
 			ContinueDebugEvent(e.dwProcessId, e.dwThreadId, DBG_CONTINUE);
 			break;
 		case 0xE06D7363: // C++ EH EXCEPTION
-		case 0x6BA: // File Dialog EXCEPTION
 			ContinueDebugEvent(e.dwProcessId, e.dwThreadId, DBG_EXCEPTION_NOT_HANDLED);
 			break;
 		case EXCEPTION_STACK_OVERFLOW:
 			return 5;
 		default:
+			// first chance, severity not error: let the program handle it
+			if( e.u.Exception.dwFirstChance && (e.u.Exception.ExceptionRecord.ExceptionCode >> 30) != 3 ) {
+				ContinueDebugEvent(e.dwProcessId, e.dwThreadId, DBG_EXCEPTION_NOT_HANDLED);
+				break;
+			}
 			return 3;
 		}
 		break;

@@ -327,7 +327,7 @@ static void *gc_alloc_fixed( int part, int kind, int max_count, int *count ) {
 	return ptr;
 }
 
-static void *gc_alloc_var( int part, int size, int kind ) {
+static void *gc_alloc_var( int part, int size, int kind, void *owner, gc_pheader **page ) {
 	int pid = (part << PAGE_KIND_BITS) | kind;
 	gc_pheader *ph = gc_free_pages[pid];
 	gc_allocator_page_data *p = NULL;
@@ -335,6 +335,10 @@ static void *gc_alloc_var( int part, int size, int kind ) {
 	fl_cursor nblocks = (fl_cursor)(size >> GC_SBITS[part]);
 	int bid = -1;
 	while( ph ) {
+		if( ph->owner && ph->owner != owner && ph->owner_gen == gc_slice_gen ) {
+			ph = ph->next_page;
+			continue;
+		}
 		p = &ph->alloc;
 		if( p->need_flush )
 			flush_free_list(ph);
@@ -391,8 +395,37 @@ alloc_var:
 	}
 	if( nblocks > 1 ) MZERO(p->sizes + bid, nblocks);
 	p->sizes[bid] = (unsigned char)nblocks;
+	if( owner ) {
+		ph->owner = owner;
+		ph->owner_gen = gc_slice_gen;
+		*page = ph;
+	}
 	gc_free_pages[pid] = ph;
 	return ptr;
+}
+
+static void *gc_alloc_var_owned( gc_pheader *ph, int part, int size ) {
+	gc_allocator_page_data *p = &ph->alloc;
+	if( p->need_flush )
+		return NULL;
+	fl_cursor nblocks = (fl_cursor)(size >> GC_SBITS[part]);
+	gc_freelist *fl = &p->free;
+	int k;
+	for(k=fl->current;k<fl->count;k++) {
+		gc_fl *c = GET_FL(fl,k);
+		if( c->count >= nblocks ) {
+			int bid = c->pos;
+			c->pos += nblocks;
+			c->count -= nblocks;
+			if( c->count == 0 ) fl->current++;
+			if( ph->bmp )
+				ph->bmp[bid>>3] |= 1<<(bid&7);
+			if( nblocks > 1 ) MZERO(p->sizes + bid, nblocks);
+			p->sizes[bid] = (unsigned char)nblocks;
+			return ph->base + bid * p->block_size;
+		}
+	}
+	return NULL;
 }
 
 static void *gc_allocator_alloc( int *size, int page_kind ) {
@@ -416,7 +449,7 @@ static void *gc_allocator_alloc( int *size, int page_kind ) {
 		int query = sz + ((-sz) & (block - 1));
 		if( query < block * 255 ) {
 			*size = query;
-			return gc_alloc_var(p, query, page_kind);
+			return gc_alloc_var(p, query, page_kind, NULL, NULL);
 		}
 	}
 	*size = -1;
