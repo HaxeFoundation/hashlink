@@ -124,7 +124,7 @@ HL_PRIM void hl_throw( vdynamic *v ) {
 	hl_trap_ctx *trap = t->trap_current;
 	bool call_handler = false;
 	if( t->flags & HL_EXC_KILL )
-		hl_fatal("Exception Occured");
+		hl_fatal("Exception Occurred");
 	if( !(t->flags & HL_EXC_RETHROW) )
 		t->exc_stack_count = hl_setup.capture_stack(t->exc_stack_trace, HL_EXC_MAX_STACK);
 	t->exc_value = v;

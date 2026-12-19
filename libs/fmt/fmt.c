@@ -478,7 +478,7 @@ HL_PRIM fmt_mp3 *HL_NAME(mp3_open)() {
 }
 
 /**
-	Retreive last decoded frame information.
+	Retrieve last decoded frame information.
 	@param bitrate_kbps Bitrate of the frame
 	@param channels Total amount of channels in the frame.
 	@param frame_bytes The size of the frame in the input stream,
@@ -505,7 +505,7 @@ HL_PRIM void HL_NAME(mp3_frame_info)(fmt_mp3 *o, int *bitrate_kbps, int *channel
 	@param output Output stream.
 	@param outputSize Output stream size.
 	@param offset Output stream write offset.
-	@returns 0 if no MP3 data was found (end of stream/invalid data), -1 if either input buffer position invalid or output size is insufficent.
+	@returns 0 if no MP3 data was found (end of stream/invalid data), -1 if either input buffer position invalid or output size is insufficient.
 		Amount of decoded samples otherwise.
 **/
 HL_PRIM int HL_NAME(mp3_decode_frame)( fmt_mp3 *o, char *bytes, int size, int position, char *output, int outputSize, int offset ) {
@@ -532,7 +532,7 @@ HL_PRIM int HL_NAME(mp3_decode_frame)( fmt_mp3 *o, char *bytes, int size, int po
 	}
 
 	int decodedSize = samples * o->info.channels * sizeof(mp3d_sample_t);
-	// Insufficent output buffer size.
+	// Insufficient output buffer size.
 	if ( outputSize - offset < decodedSize ) {
 		hl_blocking(false);
 		return -1;
