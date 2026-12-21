@@ -199,6 +199,8 @@ static void checkCaptureFlags( HWND wnd ) {
 		disable_capture &= ~XButton1;
 	if ( !(GetAsyncKeyState(VK_XBUTTON2) & 0x8000) )
 		disable_capture &= ~XButton2;
+	if ( GetForegroundWindow() == wnd )
+		disable_capture &= ~NotForeground;
 }
 
 static bool setRelativeMode( HWND wnd, bool enabled ) {
