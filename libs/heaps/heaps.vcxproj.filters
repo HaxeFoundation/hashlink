@@ -44,6 +44,9 @@
     <ClCompile Include="..\..\include\meshoptimizer\rasterizer.cpp">
       <Filter>meshoptimizer</Filter>
     </ClCompile>
+    <ClCompile Include="..\..\include\meshoptimizer\remesher.cpp">
+      <Filter>meshoptimizer</Filter>
+    </ClCompile>
     <ClCompile Include="..\..\include\meshoptimizer\simplifier.cpp">
       <Filter>meshoptimizer</Filter>
     </ClCompile>
