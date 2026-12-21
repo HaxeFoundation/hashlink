@@ -29,7 +29,7 @@ jobs:
         build_system: [make, cmake, makegcc14]
 
         include:
-          # 1.x only: 22.04 for older glibc, 24.04 for gcc-14
+          # 1.x only: 22.04 for older glibc
           - target: linux
             runner: ubuntu-22.04
             haxe_nightly_dir: linux64
@@ -40,8 +40,7 @@ jobs:
             runner: ubuntu-22.04-arm
             haxe_nightly_dir: linux-arm64
 
-          - build_system: makegcc14
-            architecture: 32
+          - architecture: 32
             runner: ubuntu-24.04
 
           - build_system: makegcc14
