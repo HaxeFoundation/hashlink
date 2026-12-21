@@ -692,7 +692,7 @@ class Memory {
 								if( seq ) {
 									for( k in 0...i ) tl.shift();
 									tag = -1;
-									// do not add i+1 here to prevent infinit loop
+									// do not add i+1 here to prevent infinite loop
 									k += i;
 								}
 								break;

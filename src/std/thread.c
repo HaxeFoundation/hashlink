@@ -1049,7 +1049,7 @@ DEFINE_PRIM(_BYTES, thread_get_name, _THREAD);
 #include <intrin.h>
 #else // Nearly everyone uses GCC, Clang or MSVC, right?
 #error                                                                         \
-    "Neither GCC, clang or MSVC is being used. Please contribute the relevant atomic instrinsics for your compiler."
+    "Neither GCC, clang or MSVC is being used. Please contribute the relevant atomic intrinsics for your compiler."
 #endif
 
 HL_PRIM int hl_atomic_add32(int *a, int b) {
