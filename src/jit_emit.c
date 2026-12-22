@@ -43,7 +43,7 @@ typedef struct {
 	int scope_end;
 } vreg;
 
-#define MAX_TMP_ARGS	32
+#define MAX_TMP_ARGS	256
 #define MAX_TRAPS		32
 
 typedef struct _linked_inf linked_inf;
@@ -358,7 +358,7 @@ static void emit_store_mem( emit_ctx *ctx, ereg to, int offs, ereg from ) {
 #define store_args hl_emit_store_args
 void hl_emit_store_args( emit_ctx *ctx, einstr *e, ereg *args, int count ) {
 	if( count < 0 ) jit_assert();
-	if( count > 256 ) jit_error("Too many arguments");
+	if( count > MAX_TMP_ARGS ) jit_error("Too many arguments");
 	e->nargs = (unsigned short)count;
 	if( count == 0 ) return;
 	if( count == 1 ) {
