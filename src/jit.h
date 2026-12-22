@@ -106,6 +106,8 @@ typedef struct {
 	};
 } einstr;
 
+#define NARGS_CONSUMED	0xFFFF
+
 typedef enum {
 	R_VALUE			= 0,
 	R_REG			= 0x40000000,
