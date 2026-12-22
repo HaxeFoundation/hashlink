@@ -937,7 +937,7 @@ hl_code_hash *hl_code_hash_alloc( hl_code *c ) {
 	}
 
 	// look into boot code to identify globals that are constant enum constructors
-	// this is a bit hackish but we need them for remap and there's no metatada
+	// this is a bit hackish but we need them for remap and there's no metadata
 	hl_function *f = c->functions + h->functions_indexes[c->entrypoint];
 	for(i=4;i<f->nops;i++) {
 		hl_opcode *op = f->ops + i;

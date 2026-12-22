@@ -59,7 +59,7 @@ static void hl_freelist_add_range( hl_free_list *f, int pos, int count ) {
 	hl_free_bucket *b = f->buckets;
 	hl_free_bucket *prev = NULL;
 	if( !b ) {
-		// special handling for countinuous space
+		// special handling for continuous space
 		if( f->nbuckets == 0 ) {
 			f->head = pos;
 			f->nbuckets = count;

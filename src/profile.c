@@ -387,6 +387,7 @@ static void hl_profile_loop( void *_ ) {
 				data.waitLoop = true;
 				hl_condition_wait(data.waitCond);
 				data.waitLoop = false;
+				next = hl_sys_time();
 			}
 			hl_condition_release(data.waitCond);
 			continue;

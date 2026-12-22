@@ -199,6 +199,8 @@ static void checkCaptureFlags( HWND wnd ) {
 		disable_capture &= ~XButton1;
 	if ( !(GetAsyncKeyState(VK_XBUTTON2) & 0x8000) )
 		disable_capture &= ~XButton2;
+	if ( GetForegroundWindow() == wnd )
+		disable_capture &= ~NotForeground;
 }
 
 static bool setRelativeMode( HWND wnd, bool enabled ) {
@@ -240,6 +242,9 @@ static dx_event *addEvent( HWND wnd, EventType type ) {
 #define addState(wstate) { e = addEvent(wnd,WindowState); e->state = wstate; }
 
 static bool shift_downs[] = { false, false };
+// VK reported on key down, indexed by scancode | extended<<8
+// Windows can report a different VK on key up (numpad with shift / numlock)
+static unsigned char key_vk[512];
 
 static LRESULT CALLBACK WndProc( HWND wnd, UINT umsg, WPARAM wparam, LPARAM lparam ) {
 	dx_event *e = NULL;
@@ -357,11 +362,23 @@ static LRESULT CALLBACK WndProc( HWND wnd, UINT umsg, WPARAM wparam, LPARAM lpar
 				//printf("CANCEL\n");
 			}
 		}
-		bool repeat = (umsg == WM_KEYDOWN || umsg == WM_SYSKEYDOWN) && (lparam & 0x40000000) != 0;
+		bool up = umsg == WM_KEYUP || umsg == WM_SYSKEYUP;
+		bool repeat = !up && (lparam & 0x40000000) != 0;
+		int sc = (lparam >> 16) & 0x1FF;
+		int vk = (int)wparam;
+		// skip injected input (no scancode), IME (229 on down, real VK on up) and VK_PACKET (scancode is a character)
+		if( (sc & 0xFF) && vk != VK_PROCESSKEY && vk != VK_PACKET ) {
+			if( key_vk[sc] && key_vk[sc] != vk ) {
+				vk = key_vk[sc];
+				// bit 30 is per VK: clear when the VK changed while held
+				repeat = !up;
+			}
+			key_vk[sc] = up ? 0 : (unsigned char)vk;
+		}
 		// see
-		e = addEvent(wnd,(umsg == WM_KEYUP || umsg == WM_SYSKEYUP) ? KeyUp : KeyDown);
-		e->keyCode = (int)wparam;
-		e->scanCode = (lparam >> 16) & 0xFF;
+		e = addEvent(wnd,up ? KeyUp : KeyDown);
+		e->keyCode = vk;
+		e->scanCode = sc & 0xFF;
 		e->keyRepeat = repeat;
 		// L/R location
 		if( e->keyCode == VK_SHIFT ) {
@@ -458,6 +475,7 @@ static LRESULT CALLBACK WndProc( HWND wnd, UINT umsg, WPARAM wparam, LPARAM lpar
 	case WM_KILLFOCUS:
 		shift_downs[0] = false;
 		shift_downs[1] = false;
+		memset(key_vk,0,sizeof(key_vk));
 		if ( capture_mouse || relative_mouse ) ClipCursor(NULL);
 		get_events(wnd)->is_focused = false;
 		addState(Blur);
@@ -580,7 +598,7 @@ static LRESULT CALLBACK WndProc( HWND wnd, UINT umsg, WPARAM wparam, LPARAM lpar
 			UINT size = DragQueryFileW(drop, i, NULL, 0) + 1; // + zero terminator
 			// We have to make a temporary unmanaged buffer copy due to async nature of event being
 			// processed and collected by Haxe event loop, and using GC-allocated buffer risks
-			// resulting in garbage data if GC is ran at any point inbetween due to freed buffer.
+			// resulting in garbage data if GC is ran at any point in between due to freed buffer.
 			// As a consequence, this event requires checks during fetching of the next event
 			// (and window destruction) in order to ensure Haxe side gets proper buffer without memory leaks.
 			vbyte* buffer = malloc(size * sizeof(WCHAR));

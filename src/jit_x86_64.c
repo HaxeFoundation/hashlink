@@ -167,7 +167,7 @@ typedef enum {
 	MOVSX16,
 	CMP16,
 	TEST16,
-	// prefetchs
+	// prefetches
 	PREFETCHT0,
 	PREFETCHT1,
 	PREFETCHT2,
@@ -302,7 +302,7 @@ static opform OP_FORMS[] = {
 	{ "MOVSX16", LONG_OP(0x0FBF) },
 	{ "CMP16", OP16(0x3B), OP16(0x39) },
 	{ "TEST16", OP16(0x85) },
-	// prefetchs
+	// prefetches
 	{ "PREFETCHT0", FLAG_DEF64, LONG_RM(0x0F18,1) },
 	{ "PREFETCHT1", FLAG_DEF64, LONG_RM(0x0F18,2) },
 	{ "PREFETCHT2", FLAG_DEF64, LONG_RM(0x0F18,3) },

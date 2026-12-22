@@ -84,7 +84,7 @@ memfind_rb (const void  *in_block,      /*  Block containing data            */
     /*  The shift table determines how far to shift before trying to match   */
     /*  again, if a match at this point fails.  If the byte after where the  */
     /*  end of our pattern falls is not in our pattern, then we start to     */
-    /*  match again after that byte; otherwise we line up the last occurence */
+    /*  match again after that byte; otherwise we line up the last occurrence */
     /*  of that byte in our pattern under that byte, and try match again.    */
 
     if (!repeat_find || !*repeat_find)
