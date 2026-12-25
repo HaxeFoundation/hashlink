@@ -35,7 +35,7 @@ HL_PRIM vclosure *hl_alloc_closure_void( hl_type *t, void *fvalue ) {
 	return c;
 }
 
-static hl_type *hl_get_closure_type( hl_type *t ) {
+HL_PRIM hl_type *hl_get_closure_type( hl_type *t ) {
 	hl_type_fun *ft = t->fun;
 	if( ft->closure_type.kind != HFUN ) {
 		if( ft->nargs == 0 ) hl_fatal("assert");

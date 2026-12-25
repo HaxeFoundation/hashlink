@@ -750,6 +750,7 @@ typedef enum {
 HL_API vdynamic *hl_dyn_op( int op, vdynamic *a, vdynamic *b );
 
 HL_API vclosure *hl_alloc_closure_void( hl_type *t, void *fvalue );
+HL_API hl_type *hl_get_closure_type( hl_type *t );
 HL_API vclosure *hl_alloc_closure_ptr( hl_type *fullt, void *fvalue, void *ptr );
 HL_API vclosure *hl_make_fun_wrapper( vclosure *c, hl_type *to );
 HL_API void *hl_wrapper_call( void *value, void **args, vdynamic *ret );

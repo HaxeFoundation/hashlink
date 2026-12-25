@@ -305,6 +305,7 @@ static void hl_read_opcode( hl_reader *r, hl_function *f, hl_opcode *o ) {
 		case OCallMethod:
 		case OCallThis:
 		case OMakeEnum:
+		case OStackAlloc:
 			{
 				int i;
 				o->p1 = INDEX();

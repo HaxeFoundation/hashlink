@@ -81,6 +81,42 @@ extern void *hlc_static_call(void *fun, hl_type *t, void **args, vdynamic *out);
 extern void *hlc_get_wrapper(hl_type *t);
 extern void hl_entry_point();
 
+// allocations that don't outlive the function making them
+
+#define HL_STACK_VIRTUAL_SIZE(nfields)	(sizeof(vvirtual) / sizeof(void*) + (nfields) * (1 + 8 / sizeof(void*)) + 1)
+
+static inline void *hl_stack_obj( void *ptr, int size, hl_type *t ) {
+	if( !t->obj->rt || !t->obj->rt->methods ) hl_get_obj_proto(t);
+	memset(ptr, 0, size);
+	if( t->kind == HOBJ ) *(hl_type**)ptr = t;
+	return ptr;
+}
+
+static inline vvirtual *hl_stack_virtual( void *ptr, hl_type *t ) {
+	vvirtual *v = (vvirtual*)ptr;
+	int i;
+	memset(v, 0, sizeof(vvirtual) + sizeof(void*) * t->virt->nfields + t->virt->dataSize);
+	v->t = t;
+	for(i=0;i<t->virt->nfields;i++)
+		hl_vfields(v)[i] = (char*)v + t->virt->indexes[i];
+	return v;
+}
+
+static inline void hl_stack_enum( void *ptr, int size, hl_type *t, int index ) {
+	memset(ptr, 0, size);
+	((venum*)ptr)->t = t;
+	((venum*)ptr)->index = index;
+}
+
+static inline vclosure *hl_stack_closure( vclosure *c, hl_type *fullt, void *fvalue, void *v ) {
+	memset(c, 0, sizeof(vclosure));
+	c->t = hl_get_closure_type(fullt);
+	c->fun = fvalue;
+	c->hasValue = 1;
+	c->value = v;
+	return c;
+}
+
 #define HL__ENUM_CONSTRUCT__	hl_type *t; int index;
 #define HL__ENUM_INDEX__(v)		((venum*)(v))->index
 

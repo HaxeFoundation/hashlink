@@ -155,6 +155,7 @@ OP_BEGIN
 	OP(OPrefetch,R_NW,C,C)
 	OP(OAsm,C,C,C)
 	OP(OCatch,J,X,X)
+	OP(OStackAlloc,R,AR,VAR_ARGS)
 	// --
 	OP(OLast,X,X,X)
 OP_END

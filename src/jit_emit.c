@@ -907,6 +907,130 @@ static void emit_dyn_cast( emit_ctx *ctx, ereg v, hl_type *t, vreg *dst ) {
 
 static void emit_opcode( emit_ctx *ctx, hl_opcode *o );
 
+#define MAX_INLINE_ZERO	128
+
+static void emit_stack_zero( emit_ctx *ctx, ereg st, int start, int size ) {
+	if( size - start > MAX_INLINE_ZERO ) {
+		ereg args[3];
+		args[0] = st;
+		args[1] = LOAD_CONST(0,&hlt_i32);
+		args[2] = LOAD_CONST(size,&hlt_i64);
+		emit_native_call(ctx,memset,args,3,&hlt_bytes);
+	} else if( start < size ) {
+		ereg zero = LOAD_CONST_PTR(NULL);
+		for(int i=start;i<size;i+=HL_WSIZE)
+			STORE_MEM(st,i,zero);
+	}
+}
+
+static ereg emit_load_fun( emit_ctx *ctx, int findex ) {
+	hl_module *m = ctx->mod;
+	if( fun_extern(m, findex) )
+		return LOAD_CONST_PTR(fun_extern(m, findex));
+	einstr *e = emit_instr(ctx, LOAD_FUN);
+	e->mode = M_PTR;
+	e->size_offs = findex;
+	return new_value(ctx);
+}
+
+/*
+	Allocates in the stack frame of the function the value of the dst type : the compiler ensures that it is not
+	used after the function returns, nor when the opcode is run again.
+	The stack is scanned by the GC so it can point to GC values.
+*/
+static void emit_stack_alloc( emit_ctx *ctx, hl_opcode *o ) {
+	hl_module *m = ctx->mod;
+	vreg *dst = R(o->p1);
+	hl_type *t = dst->t;
+	if( m->hash || hl_setup.hot_reload ) {
+		// hot reload has to patch the live values : only do that for the heap
+		hl_opcode heap = *o;
+		switch( t->kind ) {
+		case HENUM:
+			heap.op = o->p3 ? OMakeEnum : OEnumAlloc;
+			break;
+		case HFUN:
+			heap.op = OInstanceClosure;
+			heap.p3 = o->extra[0];
+			break;
+		case HDYN:
+		case HNULL:
+			heap.op = OToDyn;
+			heap.p2 = o->extra[0];
+			break;
+		default:
+			heap.op = ONew;
+			break;
+		}
+		emit_opcode(ctx, &heap);
+		return;
+	}
+	ereg st;
+#	define ALLOC(size) st = emit_gen_size(ctx, ALLOC_STACK, (size) + jit_pad_size(size,HL_WSIZE))
+	switch( t->kind ) {
+	case HOBJ:
+	case HSTRUCT:
+		{
+			hl_runtime_obj *rt = hl_get_obj_rt(t);
+			if( !rt->methods ) {
+				// done by the first hl_alloc_obj
+				emit_test(ctx, LOAD_MEM_PTR(LOAD_CONST_PTR(&rt->methods),0), OJNotNull);
+				int jinit = emit_jump(ctx, true);
+				ereg arg = LOAD_CONST_PTR(t);
+				emit_native_call(ctx,hl_get_obj_proto,&arg,1,&hlt_bytes);
+				patch_jump(ctx, jinit);
+			}
+			ALLOC(rt->size);
+			emit_stack_zero(ctx, st, t->kind == HOBJ ? HL_WSIZE : 0, rt->size);
+			if( t->kind == HOBJ ) STORE_MEM(st, 0, LOAD_CONST_PTR(t));
+		}
+		break;
+	case HVIRTUAL:
+		{
+			int nfields = t->virt->nfields;
+			int data = sizeof(vvirtual) + nfields * HL_WSIZE;
+			ALLOC(data + t->virt->dataSize);
+			emit_stack_zero(ctx, st, HL_WSIZE, data + t->virt->dataSize);
+			STORE_MEM(st, 0, LOAD_CONST_PTR(t));
+			for(int i=0;i<nfields;i++)
+				STORE_MEM(st, sizeof(vvirtual) + i * HL_WSIZE, OFFSET(st,UNUSED,0,t->virt->indexes[i]));
+		}
+		break;
+	case HENUM:
+		{
+			hl_enum_construct *c = &t->tenum->constructs[o->p2];
+			ALLOC(c->size);
+			if( !o->p3 ) emit_stack_zero(ctx, st, HL_WSIZE, c->size);
+			STORE_MEM(st, 0, LOAD_CONST_PTR(t));
+			STORE_MEM(st, HL_WSIZE, LOAD_CONST(o->p2,&hlt_i32));
+			for(int i=0;i<o->p3;i++)
+				STORE_MEM(st, c->offsets[i], LOAD(R(o->extra[i])));
+		}
+		break;
+	case HFUN:
+		ALLOC(sizeof(vclosure));
+		STORE_MEM(st, 0, LOAD_CONST_PTR(hl_get_closure_type(m->code->functions[m->functions_indexes[o->p2]].type)));
+		STORE_MEM(st, HL_WSIZE, emit_load_fun(ctx, o->p2));
+		STORE_MEM(st, HL_WSIZE*2, LOAD_CONST(1,&hlt_i64)); // hasValue + stackCount
+		STORE_MEM(st, HL_WSIZE*3, LOAD(R(o->extra[0])));
+		break;
+	case HDYN:
+	case HNULL:
+		{
+			vreg *r = R(o->extra[0]);
+			ALLOC(sizeof(vdynamic));
+			STORE_MEM(st, 0, LOAD_CONST_PTR(r->t));
+			STORE_MEM(st, HDYN_VALUE, LOAD_CONST_PTR(NULL));
+			STORE_MEM(st, HDYN_VALUE, LOAD(r));
+		}
+		break;
+	default:
+		jit_assert();
+	}
+#	undef ALLOC
+	STORE(dst, OFFSET(st,UNUSED,0,0));
+}
+
 static void remap_phi_reg( emit_ctx *ctx, ereg *r ) {
 	if( *r >= 0 || IS_NULL(*r) )
 		return;
@@ -1747,18 +1871,14 @@ static void emit_opcode( emit_ctx *ctx, hl_opcode *o ) {
 			STORE(dst, emit_native_call(ctx,allocFun,&arg,nargs,dst->t));
 		}
 		break;
+	case OStackAlloc:
+		emit_stack_alloc(ctx, o);
+		break;
 	case OInstanceClosure:
 		{
 			ereg args[3];
 			args[0] = LOAD_CONST_PTR(m->code->functions[m->functions_indexes[o->p2]].type);
-			if( fun_extern(m, o->p2) )
-				args[1] = LOAD_CONST_PTR(fun_extern(m, o->p2));
-			else {
-				einstr *e = emit_instr(ctx, LOAD_FUN);
-				e->mode = M_PTR;
-				e->size_offs = o->p2;
-				args[1] = new_value(ctx);
-			}
+			args[1] = emit_load_fun(ctx, o->p2);
 			args[2] = LOAD(rb);
 			STORE(dst, emit_native_call(ctx,hl_alloc_closure_ptr,args,3,dst->t));
 		}
