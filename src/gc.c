@@ -246,6 +246,15 @@ static volatile int gc_slice_gen = 1;
 
 // set while the world is stopped only, tested by the write barrier
 HL_PRIM int hl_gc_marking = 0;
+static unsigned int **gc_marking_limits = NULL;
+static int gc_marking_limits_count = 0;
+
+static void gc_set_marking( bool b ) {
+	int i;
+	hl_gc_marking = b;
+	for(i=0;i<gc_marking_limits_count;i++)
+		*gc_marking_limits[i] = b ? 0 : 0xFFFFFFFF;
+}
 
 // returns true if one of the bits was not set
 static bool atomic_bit_set( unsigned char *addr, unsigned char bitmask ) {
@@ -1345,7 +1354,7 @@ static void gc_cycle_cancel() {
 		gc_wait_mark_threads();
 		gc_mark_cancel = false;
 		gc_gray.count = 0;
-		hl_gc_marking = 0;
+		gc_set_marking(false);
 		if( gc_verify ) gc_verify_end(false);
 		gc_marks_dirty = true;
 	} else
@@ -1386,7 +1395,7 @@ static void gc_cycle_start() {
 	gc_stats.last_mark = gc_stats.total_allocated;
 	gc_stats.last_mark_allocs = gc_stats.allocation_count;
 	gc_stop_world(true);
-	hl_gc_marking = 1;
+	gc_set_marking(true);
 	gc_mark_roots();
 	if( gc_verify ) gc_verify_start();
 	gc_stop_world(false);
@@ -1400,7 +1409,7 @@ static void gc_cycle_end() {
 	double time = gc_clock();
 	gc_stop_world(true);
 	gc_mark_flush_all();
-	hl_gc_marking = 0;
+	gc_set_marking(false);
 	if( gc_verify ) gc_verify_end(true);
 	gc_mark_swap();
 	gc_stop_world(false);
@@ -1541,6 +1550,16 @@ static void gc_check_mark() {
 		else
 			gc_cycle_start();
 	}
+}
+
+// the JIT code can only compare with some memory which is close to it
+HL_API void hl_gc_add_marking_limit( unsigned int *limit ) {
+	gc_global_lock(true);
+	gc_marking_limits = (unsigned int**)realloc(gc_marking_limits, sizeof(void*) * (gc_marking_limits_count + 1));
+	if( gc_marking_limits == NULL ) out_of_memory("limits");
+	gc_marking_limits[gc_marking_limits_count++] = limit;
+	*limit = hl_gc_marking ? 0 : 0xFFFFFFFF;
+	gc_global_lock(false);
 }
 
 HL_API void hl_gc_set_concurrent( bool b ) {

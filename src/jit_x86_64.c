@@ -362,6 +362,7 @@ struct _code_ctx {
 	int null_access_pos;
 	int null_field_pos;
 	int wbarrier_pos;
+	int marking_limit; // position in const_table, see hl_gc_add_marking_limit
 	int_arr wbarriers; // (jump offset, op index) for each write barrier of the function
 };
 
@@ -1197,6 +1198,12 @@ static int reserve_const_segment( code_ctx *ctx, int size, int align ) {
 	return pos;
 }
 
+// the last 4 bytes of the code are the offset to this constant
+static void add_const_ref( code_ctx *ctx, int pos ) {
+	int_arr_add_impl(&ctx->jit->galloc,&ctx->const_refs,ctx->jit->out_pos + byte_count(ctx->code) - 4);
+	int_arr_add_impl(&ctx->jit->galloc,&ctx->const_refs,pos);
+}
+
 static void alloc_const( code_ctx *ctx, uint64 value ) {
 	int pos = value_map_find(ctx->const_table_lookup, value);
 	if( pos < 0 ) {
@@ -1204,8 +1211,7 @@ static void alloc_const( code_ctx *ctx, uint64 value ) {
 		*(uint64*)byte_addr(ctx->const_table,pos) = value;
 		value_map_add_impl(&ctx->jit->galloc,&ctx->const_table_lookup,value,pos);
 	}
-	int_arr_add_impl(&ctx->jit->galloc,&ctx->const_refs,ctx->jit->out_pos + byte_count(ctx->code) - 4);
-	int_arr_add_impl(&ctx->jit->galloc,&ctx->const_refs,pos);
+	add_const_ref(ctx,pos);
 }
 
 static int emit_lea_rel( code_ctx *ctx, ereg out ) {
@@ -1395,10 +1401,9 @@ void hl_codegen_function( jit_ctx *jit ) {
 			break;
 		case WBARRIER:
 			// if( hl_gc_marking ) hl_gc_barrier(slot)
-			B(0x4C); B(0x8B); B(0x1D); W(0); // mov r11, [rip+const]
-			alloc_const(ctx,(uint64)(int_val)&hl_gc_marking);
-			B(0x41); B(0x80); B(0x3B); B(0); // cmp byte [r11], 0
-			B(0x0F); B(JNotZero);
+			B(0x3B); B(0x25); W(0); // cmp esp, [rip+limit]
+			add_const_ref(ctx,ctx->marking_limit);
+			B(0x0F); B(JUGte);
 			int_arr_add(ctx->wbarriers, byte_count(ctx->code));
 			int_arr_add(ctx->wbarriers, cur_pos);
 			W(0);
@@ -1946,6 +1951,7 @@ void hl_codegen_init( jit_ctx *jit ) {
 		byte_reserve(ctx->code,1024);
 		ctx->code.cur -= 1024;
 		ctx->wbarrier_pos = jit->out_pos + byte_count(ctx->code);
+		ctx->marking_limit = reserve_const_segment(ctx,8,8);
 		B(0x49); B(0x83); B(0x3B); B(0); // cmp qword [r11], 0
 		int jptr = jump_near(ctx,JNotZero);
 		EMIT(_RET,UNUSED,UNUSED,M_NONE);
@@ -2153,6 +2159,7 @@ void hl_codegen_final( jit_ctx *jit ) {
 		*(void**)(jit->final_code + ctx->const_table_pos + pos) = jit->final_code + offs;
 	}
 	int_arr_free(&ctx->const_addr);
+	hl_gc_add_marking_limit((unsigned int*)(jit->final_code + ctx->const_table_pos + ctx->marking_limit));
 }
 
 // MOV RAX, slot ; JMP [RAX]

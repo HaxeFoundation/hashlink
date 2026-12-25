@@ -839,6 +839,7 @@ HL_API bool hl_is_gc_ptr( void *ptr );
 // value must be given to the GC. There is no need for it when writing the stack, a GC root, or some
 // memory that has just been allocated. hl_gc_set_concurrent requires all the code to respect this.
 HL_API int hl_gc_marking;
+HL_API void hl_gc_add_marking_limit( unsigned int *limit ); // 0 when marking, 0xFFFFFFFF when not
 HL_API void hl_gc_barrier( void *slot );
 HL_API void hl_gc_barrier_range( void **slots, int count );
 HL_API void hl_gc_set_concurrent( bool b );
