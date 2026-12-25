@@ -160,6 +160,9 @@ int main(int argc, char *argv[]) {
 	hl_setup.get_wrapper = hlc_get_wrapper;
 	hl_setup.sys_args = (pchar**)(argv + 1);
 	hl_setup.sys_nargs = argc - 1;
+#	ifdef HLC_WRITE_BARRIERS
+	hl_gc_set_concurrent(true); // only if the generated code has write barriers
+#	endif
 	hl_sys_init();
 	tf.ret = &hlt_void;
 	clt.kind = HFUN;

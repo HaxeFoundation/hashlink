@@ -74,6 +74,7 @@ _MSTATIC void _MNAME(set_impl)( t_map *m, t_key key, _MVAL_TYPE value ) {
 			c = _MINDEX(m,ckey);
 			while( c >= 0 ) {
 				if( _MMATCH(c) ) {
+					_MBARRIER(&m->values[c].value);
 					m->values[c].value = value;
 					return;
 				}
@@ -87,6 +88,7 @@ _MSTATIC void _MNAME(set_impl)( t_map *m, t_key key, _MVAL_TYPE value ) {
 			_MNAME(resize)(m);
 			continue;
 		}
+		hl_gc_write_barrier(&m->lfree.buckets);
 		m->lfree = lfree;
 		break;
 	}
@@ -149,7 +151,10 @@ static void _MNAME(resize)( t_map *map ) {
 			}
 		}
 	}
-	if( map->values == old.values ) *map = cur;
+	if( map->values == old.values ) {
+		hl_gc_write_barrier_range(map,sizeof(t_map) / sizeof(void*));
+		*map = cur;
+	}
 }
 
 #ifndef _MNO_EXPORTS
@@ -184,9 +189,11 @@ retry:
 			hl_free_list lfree = m->lfree;
 			hl_freelist_add(&lfree,c);
 			if( m->values != values ) goto retry;
+			hl_gc_write_barrier(&m->lfree.buckets);
 			m->lfree = lfree;
 			m->nentries--;
 			_MERASE(c);
+			_MBARRIER(&m->values[c].value);
 			m->values[c].value = NULL;
 			if( m->maxentries < _MLIMIT ) {
 				if( prev >= 0 )
@@ -238,6 +245,7 @@ HL_PRIM varray* _MNAME(values)( t_map *m ) {
 }
 
 HL_PRIM void _MNAME(clear)( t_map *m ) {
+	hl_gc_write_barrier_range(m,sizeof(t_map) / sizeof(void*));
 	memset(m,0,sizeof(t_map));
 }
 

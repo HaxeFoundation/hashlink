@@ -120,6 +120,10 @@ static inline vclosure *hl_stack_closure( vclosure *c, hl_type *fullt, void *fva
 #define HL__ENUM_CONSTRUCT__	hl_type *t; int index;
 #define HL__ENUM_INDEX__(v)		((venum*)(v))->index
 
+// write a pointer / copy a struct into GC memory
+#define HL__SET_PTR(addr,v)		do { hl_gc_write_barrier(&(addr)); addr = v; } while( 0 )
+#define HL__SET_STRUCT(addr,v)	do { hl_gc_write_barrier_range(&(addr),sizeof(addr) / HL_WSIZE); addr = v; } while( 0 )
+
 #if defined(HL_VCC)
 #define __hl_prefetch_m0(addr) _mm_prefetch((char*)addr, _MM_HINT_T0)
 #define __hl_prefetch_m1(addr) _mm_prefetch((char*)addr, _MM_HINT_T1)

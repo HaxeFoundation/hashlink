@@ -63,6 +63,7 @@ typedef enum {
 	ADDRESS,
 	FMATH,
 	NOP,
+	WBARRIER,
 } emit_op;
 
 typedef enum {

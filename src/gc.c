@@ -155,11 +155,18 @@ int gc_allocator_get_block_id( gc_pheader *page, void *block );
 // Same as get_block_id but handles interior pointers and modify the block value
 int gc_allocator_get_block_id_interior( gc_pheader *page, void **block );
 
-// Called before marking starts: should update each page "bmp" with mark_bits
-void gc_allocator_before_mark( unsigned char *mark_bits );
+// Clear "mark_bmp" for all pages. Can run at the same time as allocations.
+void gc_clear_marks();
 
-// Called when marking ends: should call finalizers, sweep unused blocks and free empty pages
+// Called when marking ends, while the world is stopped: swap "bmp" and "mark_bmp" for all pages
+void gc_swap_marks();
+
+// Called after gc_swap_marks: should call finalizers
 void gc_allocator_after_mark();
+
+// Called after gc_allocator_after_mark: free empty pages, checking at most "max" pages.
+// Returns true if it needs to be called again
+bool gc_flush_empty_pages( int max );
 
 // Allocate a block with given size using the specified page kind.
 // Returns NULL if no block could be allocated
@@ -179,7 +186,8 @@ void gc_iter_live_blocks( gc_pheader *p, gc_block_iterator i );
 struct _gc_pheader {
 	// const
 	unsigned char *base;
-	unsigned char *bmp;
+	unsigned char *bmp; // allocated blocks
+	unsigned char *mark_bmp; // blocks reached by the current marking
 	int page_size;
 	int page_kind;
 	gc_allocator_page_data alloc;
@@ -202,8 +210,12 @@ struct _gc_pheader {
 #define GC_NO_THREADS	4
 #define GC_FORCE_MAJOR	8
 #define GC_PROFILE_MEM  16
+#define GC_NO_CONCURRENT 32
+
+#define GC_BMP_SIZE(blocks)	((((blocks) + 63) >> 6) << 3)
 
 static int gc_flags = 0;
+static int gc_verify = 0;
 static gc_pheader *gc_level1_null[1<<GC_LEVEL1_BITS] = {NULL};
 static gc_pheader **hl_gc_page_map[1<<GC_LEVEL0_BITS] = {NULL};
 static gc_pheader *gc_free_pheaders = NULL;
@@ -212,6 +224,55 @@ static gc_pheader *gc_alloc_page( int size, int kind, int block_count );
 static void gc_free_page( gc_pheader *page, int block_count );
 
 static volatile int gc_slice_gen = 1;
+
+#ifndef HL_THREADS
+#	define GC_MEMORY_BARRIER()
+#	define GC_RELEASE_BARRIER()
+#	define GC_ACQUIRE_BARRIER()
+#elif defined(HL_VCC)
+#	define GC_MEMORY_BARRIER()	MemoryBarrier()
+#	if defined(_M_ARM) || defined(_M_ARM64)
+#		define GC_RELEASE_BARRIER()	MemoryBarrier()
+#		define GC_ACQUIRE_BARRIER()	MemoryBarrier()
+#	else
+#		define GC_RELEASE_BARRIER()	_ReadWriteBarrier()
+#		define GC_ACQUIRE_BARRIER()	_ReadWriteBarrier()
+#	endif
+#else
+#	define GC_MEMORY_BARRIER()	__sync_synchronize()
+#	define GC_RELEASE_BARRIER()	__atomic_thread_fence(__ATOMIC_RELEASE)
+#	define GC_ACQUIRE_BARRIER()	__atomic_thread_fence(__ATOMIC_ACQUIRE)
+#endif
+
+// set while the world is stopped only, tested by the write barrier
+HL_PRIM int hl_gc_marking = 0;
+static unsigned int **gc_marking_limits = NULL;
+static int gc_marking_limits_count = 0;
+
+static void gc_set_marking( bool b ) {
+	int i;
+	hl_gc_marking = b;
+	for(i=0;i<gc_marking_limits_count;i++)
+		*gc_marking_limits[i] = b ? 0 : 0xFFFFFFFF;
+}
+
+// returns true if one of the bits was not set
+static bool atomic_bit_set( unsigned char *addr, unsigned char bitmask ) {
+	if( GC_MAX_MARK_THREADS <= 1 ) {
+		unsigned char v = *addr;
+		bool b = (v & bitmask) != bitmask;
+		if( b ) *addr = v | bitmask;
+		return b;
+	}
+#	if defined(HL_VCC)
+	return ((unsigned)InterlockedOr8((char*)addr,(char)bitmask) & bitmask) != bitmask;
+#	elif defined(HL_CLANG) || defined(HL_GCC)
+	return (__sync_fetch_and_or(addr,bitmask) & bitmask) != bitmask;
+#	else
+	hl_fatal("Not implemented");
+	return false;
+#	endif
+}
 
 #ifndef GC_EXTERN_API
 #include "allocator.c"
@@ -282,7 +343,7 @@ static struct {
 	int pages_allocated;
 	int pages_blocks;
 	int mark_bytes;
-	int mark_time;
+	double mark_time;
 	int mark_count;
 	int alloc_time; // only measured if gc_profile active
 } gc_stats = {0};
@@ -308,21 +369,6 @@ static int gc_roots_max = 0;
 HL_API hl_thread_info *hl_get_thread() {
 	return current_thread;
 }
-
-#ifndef HL_THREADS
-#	define GC_MEMORY_BARRIER()
-#	define GC_RELEASE_BARRIER()
-#elif defined(HL_VCC)
-#	define GC_MEMORY_BARRIER()	MemoryBarrier()
-#	if defined(_M_ARM) || defined(_M_ARM64)
-#		define GC_RELEASE_BARRIER()	MemoryBarrier()
-#	else
-#		define GC_RELEASE_BARRIER()	_ReadWriteBarrier()
-#	endif
-#else
-#	define GC_MEMORY_BARRIER()	__sync_synchronize()
-#	define GC_RELEASE_BARRIER()	__atomic_thread_fence(__ATOMIC_RELEASE)
-#endif
 
 // never inlined : its return address is the frame that saved the context
 static GC_NOINLINE void gc_save_context(hl_thread_info *t, void *prev_stack, void *caller_pc, void *caller_sp ) {
@@ -488,8 +534,10 @@ static void gc_stop_world( bool b ) {
 		GC_MEMORY_BARRIER();
 	} else {
 		// releasing global lock will release all threads
-		if( --gc_stop_depth == 0 )
+		if( --gc_stop_depth == 0 ) {
+			GC_RELEASE_BARRIER();
 			gc_threads.stopping_world = false;
+		}
 	}
 #	else
 	if( b ) gc_save_context(current_thread,&b,NULL,NULL);
@@ -577,22 +625,26 @@ static gc_pheader *gc_alloc_page( int size, int kind, int block_count ) {
 		hl_fatal("Page memory is not correctly aligned");
 	p->page_size = size;
 	p->page_kind = kind;
-	p->bmp = NULL;
+	p->bmp = (unsigned char*)calloc(2,GC_BMP_SIZE(block_count));
+	if( !p->bmp ) out_of_memory("markbits");
+	p->mark_bmp = p->bmp + GC_BMP_SIZE(block_count);
 
 	// update stats
 	gc_stats.pages_count++;
 	gc_stats.pages_allocated++;
 	gc_stats.pages_blocks += block_count;
 	gc_stats.pages_total_memory += size;
-	gc_stats.mark_bytes += (block_count + 7) >> 3;
+	gc_stats.mark_bytes += GC_BMP_SIZE(block_count) * 2;
 
-	// register page in page map
+	// register page in page map, which can be read by concurrent marking
 	int i;
+	GC_RELEASE_BARRIER();
 	for(i=0;i<size>>GC_MASK_BITS;i++) {
 		void *ptr = p->base + (i<<GC_MASK_BITS);
 		if( GC_GET_LEVEL1(ptr) == gc_level1_null ) {
 			gc_pheader **level = (gc_pheader**)malloc(sizeof(void*) * (1<<GC_LEVEL1_BITS));
 			MZERO(level,sizeof(void*) * (1<<GC_LEVEL1_BITS));
+			GC_RELEASE_BARRIER();
 			GC_GET_LEVEL1(ptr) = level;
 		}
 		GC_GET_PAGE(ptr) = p;
@@ -610,7 +662,8 @@ static void gc_free_page( gc_pheader *ph, int block_count ) {
 	gc_stats.pages_count--;
 	gc_stats.pages_blocks -= block_count;
 	gc_stats.pages_total_memory -= ph->page_size;
-	gc_stats.mark_bytes -= (block_count + 7) >> 3;
+	gc_stats.mark_bytes -= GC_BMP_SIZE(block_count) * 2;
+	free(ph->bmp < ph->mark_bmp ? ph->bmp : ph->mark_bmp);
 	gc_free_page_memory(ph->base,ph->page_size);
 	ph->next_page = gc_free_pheaders;
 	gc_free_pheaders = ph;
@@ -786,18 +839,19 @@ typedef struct {
 	hl_semaphore *ready;
 	int mark_count;
 	volatile int has_work;
+	bool clear_marks;
 	hl_thread *tid;
 } gc_mthread;
 
 static float gc_mark_threshold = 0.2f;
-static int mark_size = 0;
-static unsigned char *mark_data = NULL;
 static gc_mstack global_mark_stack = {0};
 static int gc_mark_threads = GC_MAX_MARK_THREADS;
+static volatile int gc_mark_workers = 1; // number of threads used by the current marking
 static gc_mthread mark_threads[GC_MAX_MARK_THREADS] = {0};
 static volatile unsigned int mark_threads_active = 0;
 static hl_semaphore *mark_threads_done;
 static volatile bool gc_marking = false;
+static volatile bool gc_mark_cancel = false;
 static int gc_mark_spin = 2000;
 
 #define GC_STACK_BEGIN(st) register void **__current_stack = (st)->cur; gc_mstack *__current_mstack = st;
@@ -858,29 +912,13 @@ static bool atomic_mask_set( volatile unsigned int *addr, unsigned int bitmask )
 #	endif
 }
 
-static bool atomic_bit_set( unsigned char *addr, unsigned char bitmask ) {
-	if( GC_MAX_MARK_THREADS <= 1 ) {
-		unsigned char v = *addr;
-		bool b = (v & bitmask) == 0;
-		if( b ) *addr = v | bitmask;
-		return b;
-	}
-#	if defined(HL_VCC)
-	return ((unsigned)InterlockedOr8((char*)addr,(char)bitmask) & bitmask) == 0;
-#	elif defined(HL_CLANG) || defined(HL_GCC)
-	return (__sync_fetch_and_or(addr,bitmask) & bitmask) == 0;
-#	else
-	hl_fatal("Not implemented");
-	return false;
-#	endif
-}
-
 static void gc_dispatch_mark( gc_mstack *st, bool all ) {
 	int nthreads = 0;
 	int i;
-	if( mark_threads_active == (1<<gc_mark_threads) - 1 )
+	int workers = gc_mark_workers;
+	if( mark_threads_active == (1<<workers) - 1 )
 		return;
-	for(i=0;i<gc_mark_threads;i++)
+	for(i=0;i<workers;i++)
 		if( (mark_threads_active&(1<<i)) == 0 )
 			nthreads++;
 	if( nthreads == 0 )
@@ -888,7 +926,7 @@ static void gc_dispatch_mark( gc_mstack *st, bool all ) {
 	int count = all ? (GC_STACK_COUNT(st) + nthreads - 1) / nthreads : GC_STACK_COUNT(st) / (nthreads + 1);
 	if( count == 0 )
 		return;
-	for(i=0;i<gc_mark_threads;i++) {
+	for(i=0;i<workers;i++) {
 		gc_mthread *t = &mark_threads[i];
 		if( !atomic_mask_set(&mark_threads_active,1<<i) )
 			continue;
@@ -907,8 +945,8 @@ static void gc_dispatch_mark( gc_mstack *st, bool all ) {
 		}
 	}
 	if( all ) {
-		if( nthreads != gc_mark_threads ) hl_fatal("assert");
-		for(i=0;i<gc_mark_threads;i++) {
+		if( nthreads != workers ) hl_fatal("assert");
+		for(i=0;i<workers;i++) {
 			gc_mthread *t = &mark_threads[i];
 			hl_semaphore_release(t->ready);
 			t->has_work = 1;
@@ -928,6 +966,19 @@ static struct {
 
 static void *gc_remap_find( void *p );
 
+// Returns true if the block was not already marked. Not allocated blocks are ignored : they can only
+// be reached by a dead pointer and might get allocated (and marked) at any time.
+static GC_FORCEINLINE bool gc_mark_block( gc_pheader *page, int bid ) {
+	int pos = bid >> 3;
+	unsigned char mask = (unsigned char)(1<<(bid&7));
+	if( (((volatile unsigned char*)page->mark_bmp)[pos] & mask) != 0 )
+		return false;
+	if( (((volatile unsigned char*)page->bmp)[pos] & mask) == 0 )
+		return false;
+	GC_ACQUIRE_BARRIER();
+	return atomic_bit_set(page->mark_bmp + pos,mask);
+}
+
 static GC_FORCEINLINE int gc_flush_mark_gen( gc_mstack *stack, bool remap ) {
 	GC_STACK_BEGIN(stack);
 	if( !__current_stack ) return 0;
@@ -938,6 +989,8 @@ static GC_FORCEINLINE int gc_flush_mark_gen( gc_mstack *stack, bool remap ) {
 	while( true ) {
 		if( bpos == bcount ) {
 			bcount = 0;
+			if( gc_mark_cancel )
+				__current_stack = __current_mstack->end - __current_mstack->size + 1;
 			while( bcount < GC_MARK_BATCH ) {
 				void *b = *--__current_stack;
 				if( !b ) { __current_stack++; break; }
@@ -955,7 +1008,7 @@ static GC_FORCEINLINE int gc_flush_mark_gen( gc_mstack *stack, bool remap ) {
 		vdynamic *ptr = (vdynamic*)block;
 		ptr += 0; // prevent unreferenced warning
 #		endif
-		if( (count++ & (1 << REGULAR_BITS)) != regular_mask && GC_MAX_MARK_THREADS > 1 && gc_mark_threads > 1 ) {
+		if( (count++ & (1 << REGULAR_BITS)) != regular_mask && GC_MAX_MARK_THREADS > 1 && gc_mark_workers > 1 ) {
 			regular_mask = regular_mask ? 0 : 1 << REGULAR_BITS;
 			GC_STACK_END();
 			gc_dispatch_mark(stack,false);
@@ -998,7 +1051,7 @@ static GC_FORCEINLINE int gc_flush_mark_gen( gc_mstack *stack, bool remap ) {
 				block++;
 				continue;
 			}
-			p = *block++;
+			p = *(void*volatile*)block++; // can be modified while we are marking
 			pos++;
 			if( !p ) continue;
 			if( remap ) {
@@ -1012,10 +1065,7 @@ static GC_FORCEINLINE int gc_flush_mark_gen( gc_mstack *stack, bool remap ) {
 			if( !page || !INPAGE(p,page) ) continue;
 			int bid = gc_allocator_get_block_id(page,p);
 			if( bid < 0 ) continue;
-			unsigned char *bmp = &page->bmp[bid>>3];
-			unsigned char bmask = (unsigned char)(1<<(bid&7));
-			if( (*bmp & bmask) != 0 ) continue;
-			if( !atomic_bit_set(bmp,bmask) ) continue;
+			if( !gc_mark_block(page,bid) ) continue;
 			if( MEM_HAS_PTR(page->page_kind) ) DRAM_PREFETCH(p);
 			GC_PUSH_GEN(p,page);
 		}
@@ -1046,29 +1096,115 @@ static void gc_mark_stack( void *start, void *end ) {
 #		else
 		int bid = gc_allocator_get_block_id(page, p);
 #		endif
-		if( bid >= 0 && (page->bmp[bid>>3] & (1<<(bid&7))) == 0 ) {
-			page->bmp[bid>>3] |= 1<<(bid&7);
+		if( bid >= 0 && gc_mark_block(page,bid) ) {
 			GC_PUSH_GEN(p,page);
 		}
 	}
 	GC_STACK_END();
 }
 
-static void gc_mark() {
-	GC_STACK_BEGIN(&global_mark_stack);
-	int mark_bytes = gc_stats.mark_bytes;
-	int i;
-	// prepare mark bits
-	if( mark_bytes > mark_size ) {
-		gc_free_page_memory(mark_data, mark_size);
-		if( mark_size == 0 ) mark_size = GC_PAGE_SIZE;
-		while( mark_size < mark_bytes )
-			mark_size <<= 1;
-		mark_data = gc_alloc_page_memory(mark_size);
-		if( mark_data == NULL ) out_of_memory("markbits");
+// -------------------------  WRITE BARRIER ----------------------------------------------------------
+//
+// Marking runs while the program is running : it marks everything that was reachable when it started
+// (snapshot at the beginning) and everything that gets allocated until it ends. For this to be true a
+// pointer which is overwritten in the heap needs to be marked before being lost, since it might not
+// have been visited yet. Only heap writes are concerned : roots and stacks are part of the snapshot.
+//
+// There must be no safepoint between the barrier and the corresponding write.
+
+static struct {
+	void **data;
+	int count;
+	int max;
+	volatile unsigned int lock;
+} gc_gray = {0};
+
+static void gc_gray_lock() {
+	int spin = 0;
+	while( !atomic_mask_set(&gc_gray.lock,1) ) {
+		if( ++spin < 1000 )
+			GC_CPU_PAUSE();
+		else
+			hl_thread_yield();
 	}
-	MZERO(mark_data,mark_bytes);
-	gc_allocator_before_mark(mark_data);
+}
+
+static void gc_gray_unlock() {
+	atomic_mask_unset(&gc_gray.lock,1);
+}
+
+HL_API void hl_gc_barrier( void *slot ) {
+	void *p = *(void**)slot;
+	if( !p ) return;
+	gc_pheader *page = GC_GET_PAGE(p);
+	if( !page || !INPAGE(p,page) ) return;
+	int bid = gc_allocator_get_block_id(page,p);
+	if( bid < 0 || !gc_mark_block(page,bid) || !MEM_HAS_PTR(page->page_kind) ) return;
+	gc_gray_lock();
+	if( gc_gray.count == gc_gray.max ) {
+		gc_gray.max = gc_gray.max ? gc_gray.max << 1 : 1024;
+		gc_gray.data = (void**)realloc(gc_gray.data, sizeof(void*) * gc_gray.max);
+		if( gc_gray.data == NULL ) out_of_memory("graystack");
+	}
+	gc_gray.data[gc_gray.count++] = p;
+	gc_gray_unlock();
+}
+
+HL_API void hl_gc_barrier_range( void **slots, int count ) {
+	while( count-- > 0 )
+		hl_gc_barrier(slots++);
+}
+
+// move the blocks marked by the write barrier to the (empty) stack
+static bool gc_gray_flush( gc_mstack *st ) {
+	if( gc_gray.count == 0 ) return false;
+	gc_gray_lock();
+	int count = gc_gray.count;
+	while( st->size <= count + 1 )
+		hl_gc_mark_grow(st);
+	memcpy(st->cur, gc_gray.data, count * sizeof(void*));
+	st->cur += count;
+	gc_gray.count = 0;
+	gc_gray_unlock();
+	return count > 0;
+}
+
+// -------------------------  MARKING CYCLE ----------------------------------------------------------
+
+typedef enum {
+	GC_IDLE,		// waiting for next cycle
+	GC_MARKING,		// marking threads are running, write barrier is enabled
+	GC_CLEARING,	// a marking thread is clearing the bits for the next cycle
+	GC_FREEING,		// empty pages are being freed
+} gc_phase;
+
+static gc_phase gc_cycle = GC_IDLE;
+static bool gc_marks_dirty = false;
+static bool gc_concurrent = false;
+static int gc_concurrent_threads = 1;
+static double gc_cycle_time;
+static double gc_cycle_pause[2];
+
+HL_API double hl_sys_time( void );
+
+static double gc_clock() {
+#	ifdef HL_WIN
+	static LARGE_INTEGER freq = {0};
+	LARGE_INTEGER t;
+	if( freq.QuadPart == 0 ) QueryPerformanceFrequency(&freq);
+	QueryPerformanceCounter(&t);
+	return (double)t.QuadPart / (double)freq.QuadPart;
+#	else
+	return hl_sys_time();
+#	endif
+}
+
+// mark everything directly accessible, while the world is stopped
+static void gc_mark_roots() {
+	GC_STACK_BEGIN(&global_mark_stack);
+	int i;
+	// the remaining blocks of the slices are not marked
+	gc_slice_gen++;
 	// push roots
 	for(i=0;i<gc_roots_count;i++) {
 		void *p = *gc_roots[i];
@@ -1081,8 +1217,7 @@ static void gc_mark() {
 		page = GC_GET_PAGE(p);
 		if( !page || !INPAGE(p,page) ) continue; // the value was set to a not gc allocated ptr
 		int bid = gc_allocator_get_block_id(page, p);
-		if( bid >= 0 && (page->bmp[bid>>3] & (1<<(bid&7))) == 0 ) {
-			page->bmp[bid>>3] |= 1<<(bid&7);
+		if( bid >= 0 && gc_mark_block(page,bid) ) {
 			GC_PUSH_GEN(p,page);
 		}
 	}
@@ -1103,18 +1238,32 @@ static void gc_mark() {
 			if( seq == t->gc_ctx_seq ) break;
 		}
 	}
+}
 
+static void gc_wait_mark_threads() {
+	while( mark_threads_active )
+		hl_semaphore_acquire(mark_threads_done);
+}
+
+// finish marking while the world is stopped, using all threads
+static void gc_mark_flush_all() {
 	gc_mstack *st = &global_mark_stack;
+	int i;
 	if( gc_mark_threads <= 1 )
 		gc_flush_mark(st);
 	else {
 		gc_marking = true;
-		gc_dispatch_mark(st, true);
+		gc_mark_workers = gc_mark_threads;
+		gc_wait_mark_threads();
+		gc_gray_flush(st);
+		if( GC_STACK_COUNT(st) < 256 )
+			gc_flush_mark(st);
+		else
+			gc_dispatch_mark(st, true);
+		// wait threads to finish
+		gc_wait_mark_threads();
 		if( GC_STACK_COUNT(st) > 0 )
 			hl_fatal("assert");
-		// wait threads to finish
-		while( mark_threads_active )
-			hl_semaphore_acquire(mark_threads_done);
 		gc_marking = false;
 		for(i=0;i<gc_mark_threads;i++) {
 			gc_mthread *t = &mark_threads[i];
@@ -1122,7 +1271,161 @@ static void gc_mark() {
 				hl_fatal("assert");
 		}
 	}
+}
+
+// -------------------------  VERIFY ----------------------------------------------------------
+//
+// HL_GC_VERIFY=1 : perform a complete marking when the cycle starts, and check when it ends that
+// everything which was reachable has been marked. If not, some write barrier is missing. The freed
+// blocks are also overwritten : this shows invalid accesses and ensures we don't follow old pointers
+// from blocks which are allocated but not yet initialized.
+
+typedef struct {
+	gc_pheader *page;
+	unsigned char *marks;
+} gc_verify_page;
+static gc_verify_page *gc_verify_pages;
+static int gc_verify_count;
+
+static void gc_verify_add_page( gc_pheader *p, int size ) {
+	gc_verify_pages = (gc_verify_page*)realloc(gc_verify_pages, sizeof(gc_verify_page) * (gc_verify_count + 1));
+	gc_verify_pages[gc_verify_count].page = p;
+	gc_verify_pages[gc_verify_count].marks = p->mark_bmp;
+	gc_verify_count++;
+	p->mark_bmp = (unsigned char*)malloc(GC_BMP_SIZE(p->alloc.max_blocks));
+	memcpy(p->mark_bmp, gc_verify_pages[gc_verify_count-1].marks, GC_BMP_SIZE(p->alloc.max_blocks));
+}
+
+// called after gc_mark_roots, since stacks can change for the threads that are blocking
+static void gc_verify_start() {
+	int i;
+	gc_mstack *st = &global_mark_stack;
+	int count = GC_STACK_COUNT(st);
+	void **roots = (void**)malloc(count * sizeof(void*));
+	memcpy(roots, st->cur - count, count * sizeof(void*));
+	gc_verify_count = 0;
+	gc_iter_pages(gc_verify_add_page);
+	gc_mark_flush_all();
+	memcpy(st->cur, roots, count * sizeof(void*));
+	st->cur += count;
+	free(roots);
+	for(i=0;i<gc_verify_count;i++) {
+		gc_verify_page *v = &gc_verify_pages[i];
+		unsigned char *marks = v->page->mark_bmp;
+		v->page->mark_bmp = v->marks;
+		v->marks = marks;
+	}
+}
+
+static void gc_verify_end( bool check ) {
+	int i, bid, lost = 0;
+	for(i=0;i<gc_verify_count;i++) {
+		gc_pheader *p = gc_verify_pages[i].page;
+		unsigned char *marks = gc_verify_pages[i].marks;
+		for(bid=0;check && bid<p->alloc.max_blocks;bid++) {
+			int mask = 1 << (bid&7);
+			if( (marks[bid>>3] & mask) == 0 || (p->mark_bmp[bid>>3] & mask) != 0 ) continue;
+			void **block = (void**)(p->base + bid * p->alloc.block_size);
+			if( lost++ < 10 ) {
+				printf("GC-VERIFY block %p kind %d size %d was not marked", block, p->page_kind, gc_allocator_fast_block_size(p,block));
+				if( p->page_kind == MEM_KIND_DYNAMIC && *block ) {
+					hl_type *t = (hl_type*)*block;
+					printf(" type %d", t->kind); // hl_type_str can allocate
+					if( t->kind == HOBJ ) uprintf(USTR(" %s"), t->obj->name);
+				}
+				printf("\n");
+			}
+			p->mark_bmp[bid>>3] |= mask;
+		}
+		free(marks);
+	}
+	gc_verify_count = 0;
+	if( lost ) {
+		printf("GC-VERIFY %d blocks lost\n", lost);
+		fflush(stdout);
+	}
+}
+
+// stop using mark threads and forget the current cycle, while the world is stopped
+static void gc_cycle_cancel() {
+	if( gc_cycle == GC_IDLE ) return;
+	if( gc_cycle == GC_MARKING ) {
+		gc_mark_cancel = true;
+		gc_wait_mark_threads();
+		gc_mark_cancel = false;
+		gc_gray.count = 0;
+		gc_set_marking(false);
+		if( gc_verify ) gc_verify_end(false);
+		gc_marks_dirty = true;
+	} else
+		gc_wait_mark_threads();
+	gc_cycle = GC_IDLE;
+}
+
+static void gc_mark_swap() {
+	gc_swap_marks();
+	gc_marks_dirty = true;
+	// all pages needs to be flushed and might be freed : they can't be owned
+	gc_slice_gen++;
+}
+
+// complete marking while the world is stopped
+static void gc_mark() {
+	gc_cycle_cancel();
+	if( gc_marks_dirty ) gc_clear_marks();
+	gc_mark_roots();
+	gc_mark_flush_all();
+	gc_mark_swap();
 	gc_allocator_after_mark();
+	gc_flush_empty_pages(-1);
+}
+
+static void gc_start_clear_marks() {
+	gc_mthread *t = &mark_threads[0];
+	gc_cycle = GC_CLEARING;
+	gc_marks_dirty = false;
+	if( !atomic_mask_set(&mark_threads_active,1) ) hl_fatal("assert");
+	t->clear_marks = true;
+	hl_semaphore_release(t->ready);
+	t->has_work = 1;
+}
+
+static void gc_cycle_start() {
+	gc_cycle_time = gc_clock();
+	gc_stats.last_mark = gc_stats.total_allocated;
+	gc_stats.last_mark_allocs = gc_stats.allocation_count;
+	gc_stop_world(true);
+	gc_set_marking(true);
+	gc_mark_roots();
+	if( gc_verify ) gc_verify_start();
+	gc_stop_world(false);
+	gc_cycle_pause[0] = gc_clock() - gc_cycle_time;
+	gc_cycle = GC_MARKING;
+	gc_mark_workers = gc_concurrent_threads;
+	gc_dispatch_mark(&global_mark_stack, true);
+}
+
+static void gc_cycle_end() {
+	double time = gc_clock();
+	gc_stop_world(true);
+	gc_mark_flush_all();
+	gc_set_marking(false);
+	if( gc_verify ) gc_verify_end(true);
+	gc_mark_swap();
+	gc_stop_world(false);
+	gc_cycle_pause[1] = gc_clock() - time;
+	gc_start_clear_marks();
+	gc_allocator_after_mark();
+	gc_stats.mark_count++;
+	gc_stats.mark_time += gc_cycle_pause[0] + gc_cycle_pause[1];
+	if( gc_flags & GC_PROFILE )
+		printf("GC-PROFILE %d\n\tconcurrent-time %.3g\n\tstart-pause %.3gms\n\tend-pause %.3gms\n\ttotal-pause-time %.3g\n",
+			gc_stats.mark_count,
+			gc_clock() - gc_cycle_time,
+			gc_cycle_pause[0] * 1000,
+			gc_cycle_pause[1] * 1000,
+			gc_stats.mark_time
+		);
 }
 
 static void count_free_memory( gc_pheader *page, int size ) {
@@ -1130,11 +1433,6 @@ static void count_free_memory( gc_pheader *page, int size ) {
 }
 
 static void gc_major() {
-
-#ifdef GC_SLICES
-	gc_slice_gen++;
-#endif
-
 	if( gc_flags & GC_PROFILE_MEM ) {
 		double gc_mem = gc_stats.mark_bytes;
 		int i;
@@ -1164,21 +1462,21 @@ static void gc_major() {
 		printf("GC-PROFILE-MEM %.2fMB total, %.2f%% free %.2f%% gc\n", gc_mem / (1024.0 * 1024.0), (gc_stats.free_memory * 100.0 / gc_mem), (gc_mem - gc_stats.pages_total_memory) * 100.0 / gc_mem);
 	}
 
-	int time = TIMESTAMP(), dt;
+	double time = gc_clock(), dt;
 	gc_stats.last_mark = gc_stats.total_allocated;
 	gc_stats.last_mark_allocs = gc_stats.allocation_count;
 	gc_stop_world(true);
 	gc_mark();
 	gc_stop_world(false);
-	dt = TIMESTAMP() - time;
+	dt = gc_clock() - time;
 	gc_stats.mark_count++;
 	gc_stats.mark_time += dt;
 	if( gc_flags & GC_PROFILE ) {
 		printf("GC-PROFILE %d\n\tmark-time %.3g\n\talloc-time %.3g\n\ttotal-mark-time %.3g\n\ttotal-alloc-time %.3g\n\tallocated %d (%dKB)\n",
 			gc_stats.mark_count,
-			dt/1000.,
+			dt,
 			(gc_stats.alloc_time - last_profile.alloc_time)/1000.,
-			gc_stats.mark_time/1000.,
+			gc_stats.mark_time,
 			gc_stats.alloc_time/1000.,
 			(int)(gc_stats.allocation_count - last_profile.allocation_count),
 			(int)((gc_stats.total_allocated - last_profile.total_allocated)>>10)
@@ -1216,8 +1514,67 @@ static bool gc_is_active = true;
 static void gc_check_mark() {
 	int64 m = gc_stats.total_allocated - gc_stats.last_mark;
 	int64 b = gc_stats.allocation_count - gc_stats.last_mark_allocs;
-	if( (m > gc_stats.pages_total_memory * gc_mark_threshold || b > gc_stats.pages_blocks * gc_mark_threshold || (gc_flags & GC_FORCE_MAJOR)) && gc_is_active )
+	bool need_mark = m > gc_stats.pages_total_memory * gc_mark_threshold || b > gc_stats.pages_blocks * gc_mark_threshold;
+	switch( gc_cycle ) {
+	case GC_MARKING:
+		if( mark_threads_active ) {
+			// we are allocating too fast : wait for the marking to end
+			if( need_mark ) gc_cycle_end();
+			return;
+		}
+		// new blocks marked by the write barrier
+		if( gc_gray_flush(&global_mark_stack) ) {
+			gc_dispatch_mark(&global_mark_stack, true);
+			return;
+		}
+		gc_cycle_end();
+		return;
+	case GC_CLEARING:
+		if( mark_threads_active ) return;
+		gc_cycle = GC_FREEING;
+		return;
+	case GC_FREEING:
+		if( gc_flush_empty_pages(256) && !need_mark ) return;
+		gc_cycle = GC_IDLE;
+		return;
+	default:
+		break;
+	}
+	if( (gc_flags & GC_FORCE_MAJOR) && gc_is_active )
 		gc_major();
+	else if( need_mark && gc_is_active ) {
+		if( !gc_concurrent || (gc_flags & GC_NO_CONCURRENT) || gc_remap.count )
+			gc_major();
+		else if( gc_marks_dirty )
+			gc_start_clear_marks();
+		else
+			gc_cycle_start();
+	}
+}
+
+// the JIT code can only compare with some memory which is close to it
+HL_API void hl_gc_add_marking_limit( unsigned int *limit ) {
+	gc_global_lock(true);
+	gc_marking_limits = (unsigned int**)realloc(gc_marking_limits, sizeof(void*) * (gc_marking_limits_count + 1));
+	if( gc_marking_limits == NULL ) out_of_memory("limits");
+	gc_marking_limits[gc_marking_limits_count++] = limit;
+	*limit = hl_gc_marking ? 0 : 0xFFFFFFFF;
+	gc_global_lock(false);
+}
+
+HL_API void hl_gc_set_concurrent( bool b ) {
+	gc_global_lock(true);
+	if( gc_mark_threads <= 1 ) b = false;
+#	ifndef HL_CONSOLE
+	char *env = getenv("HL_GC_CONCURRENT");
+	if( env ) {
+		gc_concurrent_threads = atoi(env);
+		if( gc_concurrent_threads < 1 ) b = false;
+	}
+#	endif
+	if( gc_concurrent_threads > gc_mark_threads ) gc_concurrent_threads = gc_mark_threads;
+	gc_concurrent = b;
+	gc_global_lock(false);
 }
 
 static int gc_default_mark_threads() {
@@ -1245,7 +1602,14 @@ static void mark_thread_main( void *param ) {
 			GC_CPU_PAUSE();
 		hl_semaphore_acquire(inf->ready);
 		inf->has_work = 0;
-		inf->mark_count += gc_flush_mark(&inf->stack);
+		if( inf->clear_marks ) {
+			inf->clear_marks = false;
+			gc_clear_marks();
+		} else {
+			do {
+				inf->mark_count += gc_flush_mark(&inf->stack);
+			} while( !gc_mark_cancel && gc_gray_flush(&inf->stack) );
+		}
 		if( !atomic_mask_unset(&mark_threads_active, 1 << index) ) hl_fatal("assert");
 		if( mark_threads_active == 0 ) hl_semaphore_release(mark_threads_done);
 	}
@@ -1274,8 +1638,9 @@ static void hl_gc_init() {
 		gc_flags |= GC_PROFILE_MEM;
 	if( getenv("HL_DUMP_MEMORY") )
 		gc_flags |= GC_DUMP_MEM;
+	if( getenv("HL_GC_VERIFY") )
+		gc_verify = atoi(getenv("HL_GC_VERIFY"));
 #	endif
-	gc_stats.mark_bytes = 4; // prevent reading out of bmp
 	memset(&gc_threads,0,sizeof(gc_threads));
 #	ifdef HL_THREADS
 	hl_add_root(&gc_threads.global_lock);
@@ -1287,6 +1652,8 @@ static void hl_gc_init() {
 #	ifdef HL_THREADS
 	mark_threads_done = hl_semaphore_alloc(0);
 	gc_mark_threads = gc_default_mark_threads();
+	gc_concurrent_threads = gc_mark_threads >> 2;
+	if( gc_concurrent_threads < 1 ) gc_concurrent_threads = 1;
 	char *nthreads = getenv("HL_GC_THREADS");
 	if( nthreads ) {
 		gc_mark_threads = atoi(nthreads);
@@ -1306,6 +1673,7 @@ static void hl_gc_init() {
 
 static void hl_gc_free() {
 #	ifdef HL_THREADS
+	gc_cycle_cancel();
 	hl_remove_root(&gc_threads.global_lock);
 #	endif
 }
@@ -1345,6 +1713,7 @@ HL_API void hl_blocking( bool b ) {
 				gc_global_lock(true);
 				gc_global_lock(false);
 			}
+			GC_ACQUIRE_BARRIER();
 		}
 	}
 }
@@ -1663,8 +2032,12 @@ HL_API void hl_gc_stats( double *total_allocated, double *allocation_count, doub
 	*current_memory = (double)gc_stats.pages_total_memory;
 }
 
+HL_API void hl_gc_world( bool stop );
+
 HL_API void hl_gc_enable( bool b ) {
+	if( !b ) hl_gc_world(true); // also stop marking
 	gc_is_active = b;
+	if( !b ) hl_gc_world(false);
 }
 
 HL_API int hl_gc_get_flags() {
@@ -1684,7 +2057,7 @@ HL_API void hl_gc_profile( bool b ) {
 	if( b )
 		gc_flags |= GC_PROFILE;
 	else
-		gc_flags &= GC_PROFILE;
+		gc_flags &= ~GC_PROFILE;
 }
 
 static FILE *fdump;
@@ -1854,6 +2227,7 @@ HL_API void hl_gc_world( bool stop ) {
 	if( stop ) {
 		gc_global_lock(true);
 		gc_stop_world(true);
+		gc_cycle_cancel(); // allow to modify memory without write barrier
 	} else {
 		gc_stop_world(false);
 		gc_global_lock(false);

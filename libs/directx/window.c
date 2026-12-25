@@ -934,6 +934,7 @@ HL_PRIM bool HL_NAME(win_get_next_event)( dx_window *win, dx_event *e ) {
 		return false;
 	}
 	save = e->t;
+	hl_gc_write_barrier(&e->dropFile);
 	memcpy(e,&buf->events[buf->next_event++],sizeof(dx_event));
 	if ( e->type == DropFile ) {
 		// See WM_DROPFILES comment regarding GC

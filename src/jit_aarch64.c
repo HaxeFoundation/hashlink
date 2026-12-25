@@ -1380,6 +1380,37 @@ void hl_codegen_flush( jit_ctx *jit ) {
 	if( ctx->pos_map ) ctx->pos_map[ctx->cur_op + 1] = ctx->code.cur;
 }
 
+// if( hl_gc_marking ) hl_gc_barrier(slot), the call is emitted after the function
+static void emit_wbarrier( code_ctx *ctx ) {
+	emit_const_load(ctx, ARM_TMP1, (uint64_t)(uintptr_t)&hl_gc_marking);
+	encode_ldr_str_imm(ctx, 2, 0, 1, 0, ARM_TMP1, ARM_TMP1); // LDR W16, [X16]
+	if( ctx->long_cond )
+		encode_cbz_cbnz(ctx, 0, /*CBZ*/0, 2, ARM_TMP1); // skip the branch
+	int_arr_add(ctx->wbarriers, byte_count(ctx->code));
+	int_arr_add(ctx->wbarriers, ctx->cur_op);
+	if( ctx->long_cond )
+		encode_branch_uncond(ctx, 0);
+	else
+		encode_cbz_cbnz(ctx, 0, /*CBNZ*/1, 0, ARM_TMP1);
+}
+
+static void emit_wbarrier_call( code_ctx *ctx, int branch_pos, int op ) {
+	einstr *e = ctx->jit->reg_instrs + op;
+	patch_branch(ctx, branch_pos, byte_count(ctx->code), !ctx->long_cond);
+	int offs = e->size_offs;
+	Arm64Reg base = ARM_TMP2;
+	if( REG_KIND(e->a) == R_REG ) {
+		base = gpr_id(e->a);
+		offs += REG_VALUE(e->a);
+	} else
+		emit_mov(ctx, R(ARM_TMP2), e->a, M_PTR);
+	emit_lea_imm(ctx, ARM_TMP1, base, offs);
+	int call_pos = byte_count(ctx->code);
+	encode_branch_link(ctx, (ctx->wbarrier_pos - (ctx->jit->out_pos + call_pos)) >> 2);
+	int back_pos = byte_count(ctx->code);
+	encode_branch_uncond(ctx, (ctx->pos_map[op + 1] - back_pos) >> 2);
+}
+
 void hl_codegen_function( jit_ctx *jit ) {
 	code_ctx *ctx = jit->code;
 	int funs_prev = int_arr_count(ctx->funs);
@@ -1395,6 +1426,7 @@ retry:
 	byte_free(&ctx->code);
 	int_arr_free(&ctx->branch_fixups);
 	int_arr_free(&ctx->addr_fixups);
+	int_arr_free(&ctx->wbarriers);
 	free(ctx->pos_map);
 	ctx->pos_map = (int*)malloc((jit->reg_instr_count + 1) * sizeof(int));
 	ctx->pos_map[0] = 0;
@@ -1492,6 +1524,9 @@ retry:
 		case STORE:
 			emit_store(ctx, e);
 			break;
+		case WBARRIER:
+			emit_wbarrier(ctx);
+			break;
 		case LOAD_ADDR:
 			emit_load_addr(ctx, e, out);
 			break;
@@ -1549,6 +1584,11 @@ retry:
 		}
 
 		if( ctx->code.cur > ctx->code.max ) jit_error("aarch64 code buffer overrun");
+	}
+	for( int i = 0; i < int_arr_count(ctx->wbarriers); i += 2 ) {
+		byte_reserve(ctx->code, MAX_OP_SIZE);
+		ctx->code.cur -= MAX_OP_SIZE;
+		emit_wbarrier_call(ctx, int_arr_get(ctx->wbarriers, i), int_arr_get(ctx->wbarriers, i + 1));
 	}
 	while( byte_count(ctx->code) < PATCH_SIZE )
 		EMIT32(ctx, 0xD503201F); // NOP
@@ -1751,6 +1791,30 @@ static void emit_debug_trampoline( code_ctx *ctx ) {
 	emit_helper_epilogue(ctx);
 }
 
+// entered with X16 = slot, preserves all registers
+static void emit_wbarrier_stub( code_ctx *ctx ) {
+	regs_config *cfg = &ctx->jit->cfg;
+	int nregs = cfg->regs.nscratchs + cfg->floats.nscratchs;
+	int size = (nregs * 8 + 15) & ~15;
+	encode_ldr_str_imm(ctx, 3, 0, 1, 0, ARM_TMP1, ARM_TMP2); // LDR X17, [X16]
+	encode_cbz_cbnz(ctx, 1, /*CBNZ*/1, 2, ARM_TMP2);
+	encode_branch_reg(ctx, /*RET*/2, LR);
+	emit_helper_prologue(ctx);
+	emit_sp_offs(ctx, -size);
+	for( int load = 0; load < 2; load++ ) {
+		if( load ) {
+			emit_mov_gpr(ctx, X0, ARM_TMP1, 1);
+			emit_const_load(ctx, ARM_TMP1, (uint64_t)(uintptr_t)hl_gc_barrier);
+			encode_branch_reg(ctx, /*BLR*/1, ARM_TMP1);
+		}
+		for( int i = 0; i < cfg->regs.nscratchs; i++ )
+			encode_ldr_str_imm(ctx, 3, 0, load, i, SP_REG, gpr_id(cfg->regs.scratch[i]));
+		for( int i = 0; i < cfg->floats.nscratchs; i++ )
+			encode_ldr_str_imm(ctx, 3, 1, load, cfg->regs.nscratchs + i, SP_REG, (Arm64Reg)fpr_id(cfg->floats.scratch[i]));
+	}
+	emit_helper_epilogue(ctx);
+}
+
 void hl_codegen_init( jit_ctx *jit ) {
 	code_ctx *ctx = jit->code;
 	byte_reserve(ctx->code, 4096);
@@ -1763,6 +1827,10 @@ void hl_codegen_init( jit_ctx *jit ) {
 	ctx->null_field_pos = jit->out_pos + byte_count(ctx->code);
 	emit_null_stub(ctx, (void*)hl_jit_null_field_access, true);
 	flush_helper(ctx, ctx->null_field_pos);
+
+	ctx->wbarrier_pos = jit->out_pos + byte_count(ctx->code);
+	emit_wbarrier_stub(ctx);
+	flush_helper(ctx, ctx->wbarrier_pos);
 
 	jit->code_funs.c2hl = jit->out_pos + byte_count(ctx->code);
 	emit_c2hl_trampoline(ctx);

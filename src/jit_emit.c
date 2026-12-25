@@ -855,6 +855,24 @@ static void emit_store_size( emit_ctx *ctx, ereg dst, int dst_offset, ereg src, 
 }
 
 
+// overwrite a pointer in the heap, see hl_gc_barrier
+static void emit_store_heap( emit_ctx *ctx, ereg to, int offs, ereg v, hl_type *t ) {
+	if( hl_is_ptr(t) )
+		emit_gen_ext(ctx, WBARRIER, to, UNUSED, M_NONE, offs);
+	STORE_MEM(to, offs, v);
+}
+
+// overwrite a struct stored in the heap
+static void emit_store_heap_struct( emit_ctx *ctx, ereg to, int offs, ereg from, hl_type *t ) {
+	int size = hl_get_obj_rt(t)->size;
+	if( t->mark_bits ) {
+		for(int i=0;i<size/HL_WSIZE;i++)
+			if( t->mark_bits[i>>5] & (1U << (i&31)) )
+				emit_gen_ext(ctx, WBARRIER, to, UNUSED, M_NONE, offs + i * HL_WSIZE);
+	}
+	emit_store_size(ctx, to, offs, from, 0, size);
+}
+
 static ereg emit_conv( emit_ctx *ctx, ereg v, emit_mode from, emit_mode to, bool _unsigned ) {
 	if( from == to && !_unsigned )
 		return emit_gen(ctx,MOV,v,UNUSED,to);
@@ -1984,11 +2002,11 @@ static void emit_opcode( emit_ctx *ctx, hl_opcode *o ) {
 					if( rb->t->kind == HSTRUCT ) {
 						hl_type *ft = hl_obj_field_fetch(dst->t,o->p2)->t;
 						if( ft->kind == HPACKED ) {
-							emit_store_size(ctx,obj,field_pos,val,0,hl_get_obj_rt(ft->tparam)->size);
+							emit_store_heap_struct(ctx, obj, field_pos, val, ft->tparam);
 							break;
 						}
 					}
-					STORE_MEM(obj,field_pos, val);
+					emit_store_heap(ctx, obj, field_pos, val, rb->t);
 				}
 				break;
 			case HVIRTUAL:
@@ -1999,7 +2017,7 @@ static void emit_opcode( emit_ctx *ctx, hl_opcode *o ) {
 					ereg field = LOAD_MEM_PTR(obj,sizeof(vvirtual)+HL_WSIZE*o->p2);
 					emit_test(ctx, field, OJNull);
 					int jidx = emit_jump(ctx, true);
-					STORE_MEM(field, 0, val);
+					emit_store_heap(ctx, field, 0, val, rb->t);
 					int jend = emit_jump(ctx, false);
 					patch_jump(ctx, jidx);
 					bool need_type = dyn_need_type(rb->t);
@@ -2048,11 +2066,11 @@ static void emit_opcode( emit_ctx *ctx, hl_opcode *o ) {
 			if( ra->t->kind == HSTRUCT ) {
 				hl_type *ft = hl_obj_field_fetch(r->t,o->p1)->t;
 				if( ft->kind == HPACKED ) {
-					emit_store_size(ctx, obj, field_pos, val, 0, hl_get_obj_rt(ft->tparam)->size);
+					emit_store_heap_struct(ctx, obj, field_pos, val, ft->tparam);
 					break;
 				}
 			}
-			STORE_MEM(obj,field_pos,val);
+			emit_store_heap(ctx, obj, field_pos, val, ra->t);
 		}
 		break;
 	case OCallThis:
@@ -2220,10 +2238,13 @@ static void emit_opcode( emit_ctx *ctx, hl_opcode *o ) {
 					osize = rt->size;
 				}
 				ereg pos = (osize <= 8 && ((osize - 1) & osize) == 0) ? OFFSET(LOAD(dst), LOAD(ra), osize, 0) : OFFSET(LOAD(dst), emit_gen_ext(ctx,BINOP,LOAD(ra),MK_CONST(osize),M_I32,OMul),1,0);
-				emit_store_size(ctx, pos, 0, LOAD(rb), 0, osize);
+				if( isPtr )
+					emit_store_heap(ctx, pos, 0, LOAD(rb), rb->t);
+				else
+					emit_store_heap_struct(ctx, pos, 0, LOAD(rb), rb->t);
 			} else  {
 				ereg pos = OFFSET(LOAD(dst), LOAD(ra), hl_type_size(rb->t), sizeof(varray));
-				STORE_MEM(pos, 0, LOAD(rb));
+				emit_store_heap(ctx, pos, 0, LOAD(rb), rb->t);
 			}
 		}
 		break;
@@ -2237,7 +2258,7 @@ static void emit_opcode( emit_ctx *ctx, hl_opcode *o ) {
 		STORE(dst, LOAD_MEM(LOAD(ra),0,dst->t));
 		break;
 	case OSetref:
-		STORE_MEM(LOAD(dst),0,LOAD(ra));
+		emit_store_heap(ctx, LOAD(dst), 0, LOAD(ra), ra->t);
 		break;
 	case ORefData:
 		switch( ra->t->kind ) {
@@ -2292,7 +2313,7 @@ static void emit_opcode( emit_ctx *ctx, hl_opcode *o ) {
 	case OSetEnumField:
 		{
 			hl_enum_construct *c = &dst->t->tenum->constructs[0];
-			STORE_MEM(LOAD(dst), c->offsets[o->p2], LOAD(rb));
+			emit_store_heap(ctx, LOAD(dst), c->offsets[o->p2], LOAD(rb), rb->t);
 		}
 		break;
 	case ONullCheck:

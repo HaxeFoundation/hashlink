@@ -834,6 +834,18 @@ HL_API void hl_add_root( void *ptr );
 HL_API void hl_remove_root( void *ptr );
 HL_API void hl_gc_major( void );
 HL_API bool hl_is_gc_ptr( void *ptr );
+
+// Concurrent marking : before overwriting a GC pointer stored in GC allocated memory, its previous
+// value must be given to the GC. There is no need for it when writing the stack, a GC root, or some
+// memory that has just been allocated. hl_gc_set_concurrent requires all the code to respect this.
+HL_API int hl_gc_marking;
+HL_API void hl_gc_add_marking_limit( unsigned int *limit ); // 0 when marking, 0xFFFFFFFF when not
+HL_API void hl_gc_barrier( void *slot );
+HL_API void hl_gc_barrier_range( void **slots, int count );
+HL_API void hl_gc_set_concurrent( bool b );
+#define hl_gc_write_barrier(slot)				do { if( hl_gc_marking ) hl_gc_barrier(slot); } while( 0 )
+#define hl_gc_write_barrier_range(slots,count)	do { if( hl_gc_marking ) hl_gc_barrier_range((void**)(slots),(int)(count)); } while( 0 )
+
 HL_API int hl_gc_get_memsize( void *ptr );
 
 HL_API void hl_blocking( bool b );

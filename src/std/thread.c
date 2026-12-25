@@ -1106,6 +1106,7 @@ HL_PRIM int hl_atomic_compare_exchange32(int *a, int expected,
 
 HL_PRIM void *hl_atomic_compare_exchange_ptr(void **a, void *expected,
                                              void *replacement) {
+  hl_gc_write_barrier(a);
 #if defined(HL_GCC_ATOMICS)
   void *_expected = expected;
   __atomic_compare_exchange(a, &_expected, &replacement, false,
@@ -1128,6 +1129,7 @@ HL_PRIM int hl_atomic_exchange32(int *a, int replacement) {
 }
 
 HL_PRIM void *hl_atomic_exchange_ptr(void **a, void *replacement) {
+  hl_gc_write_barrier(a);
 #if defined(HL_GCC_ATOMICS)
   void *ret = 0;
   __atomic_exchange(a, &replacement, &ret, __ATOMIC_SEQ_CST);
@@ -1172,6 +1174,7 @@ HL_PRIM int hl_atomic_store32(int *a, int value) {
 }
 
 HL_PRIM void *hl_atomic_store_ptr(void **a, void *value) {
+  hl_gc_write_barrier(a);
 #if defined(HL_GCC_ATOMICS)
   __atomic_store(a, &value, __ATOMIC_SEQ_CST);
   return value;

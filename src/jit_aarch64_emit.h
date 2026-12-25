@@ -62,6 +62,8 @@ struct _code_ctx {
 	int const_table_pos;
 	int null_access_pos;
 	int null_field_pos;
+	int wbarrier_pos;
+	int_arr wbarriers; // (branch pos, op index) for each write barrier of the function
 	bool long_cond; // emit B.cond as B.!cond +8 ; B target
 	bool cond_overflow;
 };

@@ -51,15 +51,18 @@ HL_PRIM hl_buffer *hl_alloc_buffer() {
 static void buffer_append_new( hl_buffer *b, const uchar *s, int len ) {
 	int size;
 	stringitem it;
+	uchar *str;
 	while( b->totlen >= (b->blen << 2) )
 		b->blen <<= 1;
 	size = (len < b->blen)?b->blen:len;
-	it = (stringitem)hl_gc_alloc_raw(sizeof(struct _stringitem));
-	it->str = (uchar*)hl_gc_alloc_noptr(size<<1);
+	str = (uchar*)hl_gc_alloc_noptr(size<<1);
+	it = (stringitem)hl_gc_alloc_raw(sizeof(struct _stringitem)); // not initialized : no alloc after this
+	it->str = str;
 	memcpy(it->str,s,len<<1);
 	it->size = size;
 	it->len = len;
 	it->next = b->data;
+	hl_gc_write_barrier(&b->data);
 	b->data = it;
 }
 

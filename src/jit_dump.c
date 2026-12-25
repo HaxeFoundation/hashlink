@@ -58,7 +58,8 @@ static const char *op_names[] = {
 	"catch",
 	"address",
 	"fmath",
-	"nop"
+	"nop",
+	"wbarrier"
 };
 
 const char *hl_natreg_str( int reg, emit_mode m );
@@ -421,6 +422,9 @@ static void dump_instr( jit_ctx *ctx, einstr *e, int cur_pos ) {
 				printf(" %s[%Xh]", val_str(e->a,M_PTR), offs);
 			printf(" = %s", reg_str(e->b));
 		}
+		break;
+	case WBARRIER:
+		printf(" %s[%Xh]", val_str(e->a,M_PTR), e->size_offs);
 		break;
 	case CONV:
 	case CONV_UNSIGNED:

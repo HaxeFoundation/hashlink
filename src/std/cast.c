@@ -516,6 +516,7 @@ HL_PRIM void hl_write_dyn( void *data, hl_type *t, vdynamic *v, bool is_tmp ) {
 				ret = hl_alloc_dynamic(v->t);
 				((vdynamic*)ret)->v = v->v;
 			}
+			hl_gc_write_barrier(data);
 			*(void**)data = ret;
 		}
 		break;
