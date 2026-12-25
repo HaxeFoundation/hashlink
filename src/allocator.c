@@ -238,7 +238,14 @@ static void flush_free_list( gc_pheader *ph ) {
 			count = 1;
 		if( (bmp[bid>>3] & (1<<(bid&7))) == 0 ) {
 			if( p->sizes ) p->sizes[bid] = 0;
-			if( gc_verify ) memset(ph->base + bid * p->block_size,0xDD,count * p->block_size);
+			if( gc_verify ) {
+				int k;
+				memset(ph->base + bid * p->block_size,0xDD,count * p->block_size);
+				// no type : ignored by the marking until it's initialized
+				if( ph->page_kind == MEM_KIND_DYNAMIC )
+					for(k=0;k<count;k++)
+						*(void**)(ph->base + (bid + k) * p->block_size) = NULL;
+			}
 			if( cur_pos && cur_pos->pos + cur_pos->count == bid )
 				cur_pos->count += count;
 			else {
