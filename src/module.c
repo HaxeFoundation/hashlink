@@ -1198,11 +1198,11 @@ void hl_module_free( hl_module *m ) {
 			hl_remove_root(m->globals_data+m->globals_indexes[i]);
 	}
 	hl_free(&m->ctx.alloc);
-	hl_free_executable_memory(m->code, m->codesize);
 #ifdef WIN64_UNWIND_TABLES
 	RtlDeleteFunctionTable(m->unwind_table);
 	free(m->unwind_table);
 #endif
+	hl_free_executable_memory(m->jit_code, m->codesize);
 	if( m->hash ) hl_code_hash_free(m->hash);
 	if( m->hot ) hl_hot_reload_free(m->hot);
 	free(m->functions_extern);

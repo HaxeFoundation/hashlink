@@ -1850,6 +1850,17 @@ HL_PRIM void hl_flush_executable_memory( void *code, int size ) {
 }
 
 HL_PRIM void hl_free_executable_memory( void *c, int size ) {
+	int i, count = 0;
+	if( c == NULL ) return;
+	// the marking limits are stored with the code
+	gc_global_lock(true);
+	for(i=0;i<gc_marking_limits_count;i++) {
+		unsigned char *limit = (unsigned char*)gc_marking_limits[i];
+		if( limit < (unsigned char*)c || limit >= (unsigned char*)c + size )
+			gc_marking_limits[count++] = gc_marking_limits[i];
+	}
+	gc_marking_limits_count = count;
+	gc_global_lock(false);
 #if defined(HL_WIN)
 	VirtualFree(c,0,MEM_RELEASE);
 #elif !defined(HL_CONSOLE)
