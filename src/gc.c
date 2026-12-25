@@ -2013,8 +2013,12 @@ HL_API void hl_gc_stats( double *total_allocated, double *allocation_count, doub
 	*current_memory = (double)gc_stats.pages_total_memory;
 }
 
+HL_API void hl_gc_world( bool stop );
+
 HL_API void hl_gc_enable( bool b ) {
+	if( !b ) hl_gc_world(true); // also stop marking
 	gc_is_active = b;
+	if( !b ) hl_gc_world(false);
 }
 
 HL_API int hl_gc_get_flags() {
