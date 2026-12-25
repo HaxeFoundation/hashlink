@@ -361,6 +361,8 @@ struct _code_ctx {
 	int const_table_pos;
 	int null_access_pos;
 	int null_field_pos;
+	int wbarrier_pos;
+	int_arr wbarriers; // (jump offset, op index) for each write barrier of the function
 };
 
 static int _incr( int*v, int n ) {
@@ -1297,6 +1299,24 @@ static void emit_cset( code_ctx *ctx, ereg out, int cond ) {
 	MOD_RM(3,0,out);
 }
 
+// out of line part of WBARRIER : lea RTMP, slot ; call stub ; jmp back
+static void emit_wbarrier_call( code_ctx *ctx, int jump_pos, int op ) {
+	jit_ctx *jit = ctx->jit;
+	einstr *e = jit->reg_instrs + op;
+	*(int*)&ctx->code.values[jump_pos] = byte_count(ctx->code) - (jump_pos + 4);
+	if( IS_REG(e->a) )
+		EMIT(_LEA,RTMP,REG_ADD_OFFSET(REG_PTR(e->a),e->size_offs),M_PTR);
+	else {
+		emit_mov(ctx, RTMP, e->a, M_PTR);
+		if( e->size_offs ) EMIT(ADD,RTMP,MK_CONST(e->size_offs),M_PTR);
+	}
+	B(0xE8);
+	W(ctx->wbarrier_pos - (jit->out_pos + byte_count(ctx->code) + 4));
+	if( jit->mod->debug ) emit_mov(ctx, MK_ADDR(RSP,-HL_WSIZE), R(RBP), M_PTR);
+	B(JAlways);
+	W(ctx->pos_map[op+1] - (byte_count(ctx->code) + 4));
+}
+
 void hl_codegen_function( jit_ctx *jit ) {
 	code_ctx *ctx = jit->code;
 	ctx->flushed = false;
@@ -1307,6 +1327,7 @@ void hl_codegen_function( jit_ctx *jit ) {
 	ctx->pos_map = (int*)malloc((jit->reg_instr_count + 1) * sizeof(int));
 	ctx->pos_map[0] = 0;
 	int const_addr_prev = int_arr_count(ctx->const_addr);
+	int_arr_free(&ctx->wbarriers);
 	byte_reserve(ctx->code,64);
 	ctx->code.cur -= 64;
 #	ifdef GEN_DEBUG
@@ -1371,6 +1392,16 @@ void hl_codegen_function( jit_ctx *jit ) {
 				emit_mov(ctx, MK_ADDR(RTMP,e->size_offs), e->b, e->mode);
 			} else
 				emit_mov(ctx, REG_ADD_OFFSET(REG_PTR(e->a),e->size_offs), e->b, e->mode);
+			break;
+		case WBARRIER:
+			// if( hl_gc_marking ) hl_gc_barrier(slot)
+			B(0x4C); B(0x8B); B(0x1D); W(0); // mov r11, [rip+const]
+			alloc_const(ctx,(uint64)(int_val)&hl_gc_marking);
+			B(0x41); B(0x80); B(0x3B); B(0); // cmp byte [r11], 0
+			B(0x0F); B(JNotZero);
+			int_arr_add(ctx->wbarriers, byte_count(ctx->code));
+			int_arr_add(ctx->wbarriers, cur_pos);
+			W(0);
 			break;
 		case PUSH:
 			if( IS_FLOAT(e->mode) ) {
@@ -1837,6 +1868,11 @@ void hl_codegen_function( jit_ctx *jit ) {
 		}
 		if( ctx->code.cur > ctx->code.max ) jit_assert();
 	}
+	for(int i=0;i<int_arr_count(ctx->wbarriers);i+=2) {
+		byte_reserve(ctx->code,64);
+		ctx->code.cur -= 64;
+		emit_wbarrier_call(ctx, int_arr_get(ctx->wbarriers,i), int_arr_get(ctx->wbarriers,i+1));
+	}
 	align_function(ctx);
 	hl_codegen_flush(jit);
 	for(int i=0;i<int_arr_count(ctx->short_jumps);i+=2) {
@@ -1900,6 +1936,41 @@ void hl_codegen_init( jit_ctx *jit ) {
 		if( nregs && hl_jit_null_rets[field] < 0 ) hl_jit_null_rets[field] = jit->out_pos + byte_count(ctx->code);
 		BREAK();
 		flush_function(ctx, pos);
+	}
+
+	// generate the write barrier stub, entered with R11 = slot, preserves all registers
+	{
+		regs_config *cfg = &jit->cfg;
+		int shadow = IS_WINCALL64 ? 0x20 : 0;
+		int nregs = cfg->regs.nscratchs + cfg->floats.nscratchs;
+		byte_reserve(ctx->code,1024);
+		ctx->code.cur -= 1024;
+		ctx->wbarrier_pos = jit->out_pos + byte_count(ctx->code);
+		B(0x49); B(0x83); B(0x3B); B(0); // cmp qword [r11], 0
+		int jptr = jump_near(ctx,JNotZero);
+		EMIT(_RET,UNUSED,UNUSED,M_NONE);
+		patch_jump_near(ctx,jptr);
+		EMIT(_PUSH,R(RBP),UNUSED,M_PTR);
+		EMIT(_MOV,R(RBP),R(RSP),M_PTR);
+		EMIT(SUB,R(RSP),MK_CONST(shadow + nregs * HL_WSIZE),M_PTR);
+		EMIT(AND,R(RSP),MK_CONST(-16),M_PTR);
+		for(int i=0;i<nregs;i++) {
+			bool is_float = i >= cfg->regs.nscratchs;
+			ereg r = is_float ? cfg->floats.scratch[i - cfg->regs.nscratchs] : cfg->regs.scratch[i];
+			emit_mov(ctx, MK_ADDR(RSP,shadow + i * HL_WSIZE), r, is_float ? M_F64 : M_PTR);
+		}
+		emit_mov(ctx, cfg->regs.arg[0], RTMP, M_PTR);
+		emit_ext(ctx,_MOV,RTMP,VAL_CONST,M_PTR,(int_val)hl_gc_barrier);
+		EMIT(_CALL,RTMP,UNUSED,M_PTR);
+		for(int i=0;i<nregs;i++) {
+			bool is_float = i >= cfg->regs.nscratchs;
+			ereg r = is_float ? cfg->floats.scratch[i - cfg->regs.nscratchs] : cfg->regs.scratch[i];
+			emit_mov(ctx, r, MK_ADDR(RSP,shadow + i * HL_WSIZE), is_float ? M_F64 : M_PTR);
+		}
+		EMIT(_MOV,R(RSP),R(RBP),M_PTR);
+		EMIT(_POP,R(RBP),UNUSED,M_PTR);
+		EMIT(_RET,UNUSED,UNUSED,M_NONE);
+		flush_function(ctx, ctx->wbarrier_pos);
 	}
 
 	// generate c2hl stub
@@ -2042,6 +2113,7 @@ void hl_codegen_init( jit_ctx *jit ) {
 void hl_codegen_free( jit_ctx *jit ) {
 	code_ctx *ctx = jit->code;
 	free(ctx->pos_map);
+	int_arr_free(&ctx->wbarriers);
 	free(ctx);
 }
 

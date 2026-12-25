@@ -182,11 +182,26 @@ static gc_pheader *gc_allocator_new_page( int pid, int block, int size, int kind
 	p->need_flush = false;
 
 	ph->next_page = gc_pages[pid];
+	GC_RELEASE_BARRIER(); // the pages list can be read by gc_clear_marks
 	gc_pages[pid] = ph;
 
 	return ph;
 }
 
+
+// tag blocks as allocated, they are also marked if the GC is currently marking
+static void gc_set_allocated( gc_pheader *ph, int bid, int count ) {
+	int first = bid >> 3, last = (bid + count - 1) >> 3;
+	int mfirst = 0xFF << (bid & 7), mlast = 0xFF >> (7 - ((bid + count - 1) & 7));
+	int i;
+	if( hl_gc_marking ) {
+		for(i=first;i<=last;i++)
+			atomic_bit_set(ph->mark_bmp + i, (unsigned char)((i == first ? mfirst : 0xFF) & (i == last ? mlast : 0xFF)));
+		GC_RELEASE_BARRIER();
+	}
+	for(i=first;i<=last;i++)
+		ph->bmp[i] |= (unsigned char)((i == first ? mfirst : 0xFF) & (i == last ? mlast : 0xFF));
+}
 
 static void flush_free_list( gc_pheader *ph ) {
 	gc_allocator_page_data *p = &ph->alloc;
@@ -223,6 +238,7 @@ static void flush_free_list( gc_pheader *ph ) {
 			count = 1;
 		if( (bmp[bid>>3] & (1<<(bid&7))) == 0 ) {
 			if( p->sizes ) p->sizes[bid] = 0;
+			if( gc_verify ) memset(ph->base + bid * p->block_size,0xDD,count * p->block_size);
 			if( cur_pos && cur_pos->pos + cur_pos->count == bid )
 				cur_pos->count += count;
 			else {
@@ -322,6 +338,7 @@ static void *gc_alloc_fixed( int part, int kind, int max_count, int *count ) {
 				ptr[i] = 0xCD;
 	}
 #	endif
+	gc_set_allocated(ph, bid, n);
 	gc_free_pages[pid] = ph;
 	*count = n;
 	return ptr;
@@ -383,18 +400,18 @@ alloc_var:
 				ptr[i] = 0xCD;
 	}
 #	endif
-	if( ph->bmp ) {
-#		ifdef GC_DEBUG
+#	ifdef GC_DEBUG
+	{
 		int i;
 		for(i=0;i<nblocks;i++) {
 			int b = bid + i;
 			if( (ph->bmp[b>>3]&(1<<(b&7))) != 0 ) hl_fatal("Alloc on marked block");
 		}
-#		endif
-		ph->bmp[bid>>3] |= 1<<(bid&7);
 	}
+#	endif
 	if( nblocks > 1 ) MZERO(p->sizes + bid, nblocks);
 	p->sizes[bid] = (unsigned char)nblocks;
+	gc_set_allocated(ph, bid, 1);
 	if( owner ) {
 		ph->owner = owner;
 		ph->owner_gen = gc_slice_gen;
@@ -418,10 +435,9 @@ static void *gc_alloc_var_owned( gc_pheader *ph, int part, int size ) {
 			c->pos += nblocks;
 			c->count -= nblocks;
 			if( c->count == 0 ) fl->current++;
-			if( ph->bmp )
-				ph->bmp[bid>>3] |= 1<<(bid&7);
 			if( nblocks > 1 ) MZERO(p->sizes + bid, nblocks);
 			p->sizes[bid] = (unsigned char)nblocks;
+			gc_set_allocated(ph, bid, 1);
 			return ph->base + bid * p->block_size;
 		}
 	}
@@ -435,6 +451,7 @@ static void *gc_allocator_alloc( int *size, int page_kind ) {
 		sz += (-sz) & (GC_PAGE_SIZE - 1);
 		*size = sz;
 		gc_pheader *ph = gc_allocator_new_page((GC_LARGE_PART << PAGE_KIND_BITS) | page_kind,sz,sz,page_kind,false);
+		gc_set_allocated(ph, 0, 1);
 		return ph->base;
 	}
 	if( sz <= GC_SIZES[GC_FIXED_PARTS-1] && page_kind != MEM_KIND_FINALIZER ) {
@@ -467,15 +484,23 @@ static bool is_zero( void *ptr, int size ) {
 	return memcmp(p,ZEROMEM,size) == 0;
 }
 
-static void gc_flush_empty_pages() {
-	int i;
-	for(i=0;i<GC_ALL_PAGES;i++) {
-		gc_pheader *ph = gc_pages[i];
-		gc_pheader *prev = NULL;
+static int gc_flush_pid = GC_ALL_PAGES;
+static gc_pheader *gc_flush_prev = NULL;
+
+// Free the pages without any allocated block, max pages at a time. Returns false when done.
+static bool gc_flush_empty_pages( int max ) {
+	while( gc_flush_pid < GC_ALL_PAGES ) {
+		int i = gc_flush_pid;
+		gc_pheader *prev = gc_flush_prev;
+		gc_pheader *ph = prev ? prev->next_page : gc_pages[i];
 		while( ph ) {
 			gc_allocator_page_data *p = &ph->alloc;
 			gc_pheader *next = ph->next_page;
-			if( ph->bmp && is_zero(ph->bmp+(p->first_block>>3),((p->max_blocks+7)>>3) - (p->first_block>>3)) ) {
+			if( max-- == 0 ) {
+				gc_flush_prev = prev;
+				return true;
+			}
+			if( is_zero(ph->bmp+(p->first_block>>3),((p->max_blocks+7)>>3) - (p->first_block>>3)) ) {
 				if( prev )
 					prev->next_page = next;
 				else
@@ -488,7 +513,10 @@ static void gc_flush_empty_pages() {
 				prev = ph;
 			ph = next;
 		}
+		gc_flush_pid++;
+		gc_flush_prev = NULL;
 	}
+	return false;
 }
 
 static int64 gc_allocator_private_memory() {
@@ -568,18 +596,33 @@ static void gc_call_finalizers(){
 	}
 }
 
-static void gc_allocator_before_mark( unsigned char *mark_cur ) {
+static void gc_clear_marks() {
+	int pid;
+	for(pid=0;pid<GC_ALL_PAGES;pid++) {
+		gc_pheader *p = gc_pages[pid];
+		while( p ) {
+			MZERO(p->mark_bmp,GC_BMP_SIZE(p->alloc.max_blocks));
+			p = p->next_page;
+		}
+	}
+}
+
+// the marked blocks become the allocated ones, the others will be freed by flush_free_list
+static void gc_swap_marks() {
 	int pid;
 	for(pid=0;pid<GC_ALL_PAGES;pid++) {
 		gc_pheader *p = gc_pages[pid];
 		gc_free_pages[pid] = p;
 		while( p ) {
-			p->bmp = mark_cur;
+			unsigned char *bmp = p->bmp;
+			p->bmp = p->mark_bmp;
+			p->mark_bmp = bmp;
 			p->alloc.need_flush = true;
-			mark_cur += (p->alloc.max_blocks + 7) >> 3;
 			p = p->next_page;
 		}
 	}
+	gc_flush_pid = 0;
+	gc_flush_prev = NULL;
 }
 
 static int gc_allocator_fast_block_size( gc_pheader *page, void *block ) {
@@ -647,7 +690,6 @@ static void gc_allocator_after_mark() {
 #	ifdef GC_DEBUG
 	gc_clear_unmarked_mem();
 #	endif
-	gc_flush_empty_pages();
 }
 
 static void gc_get_stats( int *page_count, int *private_data ) {

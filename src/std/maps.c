@@ -138,6 +138,7 @@ static int hl_freelist_get( hl_free_list *f ) {
 }
 
 #define _MVAL_TYPE vdynamic*
+#define _MBARRIER(addr) hl_gc_write_barrier(addr)
 
 // ----- INT MAP ---------------------------------
 
@@ -203,7 +204,7 @@ typedef struct {
 #define _MMATCH(c)	m->entries[c].hash == hash && ucmp(m->values[c].key,key) == 0
 #define _MKEY(m,c)	m->values[c].key
 #define	_MSET(c)	m->entries[c].hash = hash; m->values[c].key = key
-#define _MERASE(c)  m->values[c].key = NULL
+#define _MERASE(c)  hl_gc_write_barrier(&m->values[c].key); m->values[c].key = NULL
 
 #include "maps.h"
 
@@ -256,7 +257,7 @@ static void hl_ho_register() {
 #define _MMATCH(c)	m->values[c].key == key
 #define _MKEY(m,c)	m->values[c].key
 #define	_MSET(c)	m->values[c].key = key
-#define _MERASE(c)  m->values[c].key = NULL
+#define _MERASE(c)  hl_gc_write_barrier(&m->values[c].key); m->values[c].key = NULL
 
 #include "maps.h"
 
@@ -264,6 +265,7 @@ static void hl_ho_rehash( void *map ) {
 	hl_ho_map *m = (hl_ho_map*)map;
 	if( !m->values ) return;
 	hl_ho_map old = *m;
+	hl_gc_write_barrier_range(m,sizeof(hl_ho_map) / sizeof(void*));
 	memset(m,0,sizeof(hl_ho_map));
 	m->t = old.t;
 	for(int i=0;i<old.ncells;i++) {
@@ -278,7 +280,9 @@ static void hl_ho_rehash( void *map ) {
 // ----- LOOKUP MAP ---------------------------------
 
 #undef _MVAL_TYPE
+#undef _MBARRIER
 #define _MVAL_TYPE int
+#define _MBARRIER(addr)
 
 typedef struct {
 	void *key;

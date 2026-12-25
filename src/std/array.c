@@ -38,6 +38,7 @@ HL_PRIM varray *hl_alloc_array( hl_type *at, int size ) {
 
 HL_PRIM void hl_array_blit( varray *dst, int dpos, varray *src, int spos, int len ) {
 	int size = hl_type_size(dst->at);
+	if( hl_is_ptr(dst->at) ) hl_gc_write_barrier_range(hl_aptr(dst,void*) + dpos,len);
 	memmove( hl_aptr(dst,vbyte) + dpos * size, hl_aptr(src,vbyte) + spos * size, len * size);
 }
 
@@ -86,6 +87,7 @@ HL_PRIM void hl_carray_blit( void *dst, hl_type *at, int dpos, void *src, int sp
 	hl_runtime_obj *rt = at->obj->rt;
 	if( rt == NULL || rt->methods == NULL ) rt = hl_get_obj_proto(at);
 	int size = rt->size;
+	if( rt->hasPtr ) hl_gc_write_barrier_range((vbyte*)dst + dpos * size, len * size / HL_WSIZE);
 	memmove( (vbyte*)dst + dpos * size, (vbyte*)src + spos * size, len * size);
 }
 

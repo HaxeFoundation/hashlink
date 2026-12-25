@@ -50,6 +50,7 @@ static events_data *init_hl_data( uv_handle_t *h ) {
 
 static void register_callb( uv_handle_t *h, vclosure *c, int event_kind ) {
 	if( !h || !h->data ) return;
+	hl_gc_write_barrier(&UV_DATA(h)->events[event_kind]);
 	UV_DATA(h)->events[event_kind] = c;
 }
 
@@ -61,7 +62,7 @@ static void trigger_callb( uv_handle_t *h, int event_kind, vdynamic **args, int 
 	events_data *ev = UV_DATA(h);
 	vclosure *c = ev ? ev->events[event_kind] : NULL;
 	if( !c ) return;
-	if( !repeat ) ev->events[event_kind] = NULL;
+	if( !repeat ) clear_callb(h, event_kind);
 	hl_dyn_call(c, args, nargs);
 }
 
