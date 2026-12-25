@@ -2038,7 +2038,7 @@ HL_API void hl_gc_profile( bool b ) {
 	if( b )
 		gc_flags |= GC_PROFILE;
 	else
-		gc_flags &= GC_PROFILE;
+		gc_flags &= ~GC_PROFILE;
 }
 
 static FILE *fdump;
