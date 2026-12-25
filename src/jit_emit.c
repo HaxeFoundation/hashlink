@@ -937,34 +937,12 @@ static ereg emit_load_fun( emit_ctx *ctx, int findex ) {
 	Allocates in the stack frame of the function the value of the dst type : the compiler ensures that it is not
 	used after the function returns, nor when the opcode is run again.
 	The stack is scanned by the GC so it can point to GC values.
+	Hot reload doesn't patch it: it is refused if a running function uses a type whose layout changes.
 */
 static void emit_stack_alloc( emit_ctx *ctx, hl_opcode *o ) {
 	hl_module *m = ctx->mod;
 	vreg *dst = R(o->p1);
 	hl_type *t = dst->t;
-	if( m->hash || hl_setup.hot_reload ) {
-		// hot reload has to patch the live values : only do that for the heap
-		hl_opcode heap = *o;
-		switch( t->kind ) {
-		case HENUM:
-			heap.op = o->p3 ? OMakeEnum : OEnumAlloc;
-			break;
-		case HFUN:
-			heap.op = OInstanceClosure;
-			heap.p3 = o->extra[0];
-			break;
-		case HDYN:
-		case HNULL:
-			heap.op = OToDyn;
-			heap.p2 = o->extra[0];
-			break;
-		default:
-			heap.op = ONew;
-			break;
-		}
-		emit_opcode(ctx, &heap);
-		return;
-	}
 	ereg st;
 #	define ALLOC(size) st = emit_gen_size(ctx, ALLOC_STACK, (size) + jit_pad_size(size,HL_WSIZE))
 	switch( t->kind ) {

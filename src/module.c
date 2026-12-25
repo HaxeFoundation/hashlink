@@ -850,6 +850,8 @@ void hl_module_init_indexes( hl_module *m ) {
 				case OCallN:
 				case OStaticClosure:
 				case OInstanceClosure:
+				case OStackAlloc:
+					if( op->op == OStackAlloc && f->regs[op->p1]->kind != HFUN ) break;
 					if( m->functions_indexes[op->p2] < m->code->nfunctions ) {
 						hl_function *floc = m->code->functions + m->functions_indexes[op->p2];
 						if( floc->obj || floc->field.ref ) continue;
