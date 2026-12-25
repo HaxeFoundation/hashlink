@@ -171,8 +171,9 @@ static void regs_emit_mov( regs_ctx *ctx, ereg to, ereg from, emit_mode m ) {
 }
 
 static int regs_alloc_stack( regs_ctx *ctx, int size ) {
+	int align = size > 16 ? 16 : size;
 	ctx->stack_size += size;
-	ctx->stack_size += jit_pad_size(ctx->stack_size,size);
+	ctx->stack_size += jit_pad_size(ctx->stack_size,align);
 	return -ctx->stack_size;
 }
 

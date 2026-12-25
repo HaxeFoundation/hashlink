@@ -401,6 +401,13 @@ static int hash_op( hl_code_hash *h, int hash, hl_opcode *o ) {
 			HFUN(o->p2);
 			H32(o->p3);
 			break;
+		case OStackAlloc:
+			// p2 depends on the register type : see hash_op_deps
+			H32(o->p1);
+			H32(o->p3);
+			for(i=0;i<o->p3;i++)
+				H32(o->extra[i]);
+			break;
 		case ODynGet:
 			H32(o->p1);
 			H32(o->p2);
@@ -633,6 +640,19 @@ static int hash_op_deps( hl_code_hash *h, int hash, hl_function *f, hl_opcode *o
 		t = f->regs[o->p1];
 		HMIX(hash_nominal_type(h, t));
 		if( hash_is_obj(t) ) HMIX(hash_layout(t, 0));
+		break;
+	case OStackAlloc:
+		t = f->regs[o->p1];
+		if( t->kind == HFUN ) {
+			HFUN(o->p2);
+		} else {
+			H32(o->p2);
+			if( o->p3 && (t->kind == HDYN || t->kind == HNULL) )
+				hash = hash_pointer_type(h, hash, f->regs[o->extra[0]]);
+			else
+				HMIX(hash_nominal_type(h, t));
+			if( hash_is_obj(t) ) HMIX(hash_layout(t, 0));
+		}
 		break;
 	case OGetArray:
 		t = f->regs[o->p1];
