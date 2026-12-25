@@ -666,8 +666,6 @@ HL_API void hl_sys_init();
 HL_API double hl_nan( void );
 HL_API bool hl_is_dynamic( hl_type *t );
 HL_API bool hl_is_ptr( hl_type *t );
-HL_API int hl_gc_marking;
-HL_API void hl_gc_barrier( void *slot );
 HL_API bool hl_same_type( hl_type *a, hl_type *b );
 HL_API bool hl_safe_cast( hl_type *t, hl_type *to );
 
