@@ -221,7 +221,7 @@ static const char* hl_sys_android_get_internal_storage_path(void)
 {
 	/* Internal storage is always available */
 	if (!hl_android_internal_files_path) {
-		hl_android_internal_files_path = hl_sys_android_get_absolute_path_from("getFilesDir", "(Ljava/lang/String;)Ljava/io/File;");
+		hl_android_internal_files_path = hl_sys_android_get_absolute_path_from("getFilesDir", "()Ljava/io/File;");
 	}
 
 	return hl_android_internal_files_path;
